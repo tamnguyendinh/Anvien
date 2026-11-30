@@ -7,19 +7,20 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute-onnx/support/protos"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/exceptions"
-	"github.com/gomlx/gomlx/backends"
-	"github.com/gomlx/gomlx/pkg/core/dtypes"
-	. "github.com/gomlx/gomlx/pkg/core/graph"
-	"github.com/gomlx/gomlx/pkg/core/shapes"
-	"github.com/gomlx/gomlx/pkg/core/tensors"
-	timage "github.com/gomlx/gomlx/pkg/core/tensors/images"
-	"github.com/gomlx/gomlx/pkg/ml/context"
-	"github.com/gomlx/gomlx/pkg/ml/layers"
-	"github.com/gomlx/gomlx/pkg/ml/layers/attention"
-	"github.com/gomlx/gomlx/pkg/ml/layers/attention/pos"
-	"github.com/gomlx/gomlx/pkg/ml/layers/lstm"
-	"github.com/gomlx/onnx-gomlx/internal/protos"
+	. "github.com/gomlx/gomlx/core/graph"
+	"github.com/gomlx/gomlx/core/tensors"
+	"github.com/gomlx/gomlx/ml/layers/activation"
+	"github.com/gomlx/gomlx/ml/layers/attention"
+	"github.com/gomlx/gomlx/ml/layers/attention/pos"
+	"github.com/gomlx/gomlx/ml/layers/lstm"
+	"github.com/gomlx/gomlx/ml/layers/norm"
+	"github.com/gomlx/gomlx/ml/model"
+	"github.com/gomlx/gomlx/ml/nn"
 	"github.com/pkg/errors"
 )
 
@@ -42,43 +43,6 @@ func onnxImplicitExpansion(operands []*Node) []*Node {
 		}
 		return ExpandLeftToRank(n, maxRank)
 	})
-}
-
-// onnxBroadcastToCommonShape implements the full ONNX multidirectional broadcasting rule.
-// It first expands operands to the same rank (by prepending 1-dimensional axes), then
-// broadcasts all operands to a common shape where each dimension is the maximum across
-// all operands.
-//
-// This implements the ONNX broadcasting semantics as described in:
-// https://github.com/onnx/onnx/blob/main/docs/Broadcasting.md
-func onnxBroadcastToCommonShape(operands []*Node) []*Node {
-	// Step 1: Expand to common rank
-	operands = onnxImplicitExpansion(operands)
-
-	// Step 2: Find the maximum dimension for each axis
-	ranks := sliceMap(operands, func(n *Node) int { return n.Rank() })
-	maxRank := slices.Max(ranks)
-	maxDims := make([]int, maxRank)
-	for axis := range maxRank {
-		allDims := sliceMap(operands, func(n *Node) int {
-			if n.IsScalar() {
-				return 1
-			}
-			return n.Shape().Dim(axis)
-		})
-		maxDims[axis] = slices.Max(allDims)
-	}
-
-	// Step 3: Broadcast each operand to the common shape
-	result := make([]*Node, len(operands))
-	for ii, operand := range operands {
-		if !operand.IsScalar() && !slices.Equal(operand.Shape().Dimensions, maxDims) {
-			result[ii] = BroadcastToDims(operand, maxDims...)
-		} else {
-			result[ii] = operand
-		}
-	}
-	return result
 }
 
 // checkOrPromoteDTypes checks that two operands have the same dtype -- panics if not.
@@ -121,46 +85,98 @@ func (m *Model) onnxImplicitFloatPromotion(n *Node) *Node {
 // any of the operands, if they differ in rank.
 // It also handles dtype mismatches based on the Model's dtype promotion config.
 func (m *Model) convertBinaryOp(fn gomlxBinaryOp, lhs, rhs *Node) *Node {
-	operands := onnxImplicitExpansion([]*Node{lhs, rhs})
-	lhs, rhs = operands[0], operands[1]
 	lhs, rhs = m.checkOrPromoteDTypes(lhs, rhs)
-	return fn(lhs, rhs)
+	operands := runtimeBroadcast([]*Node{lhs, rhs})
+	return fn(operands[0], operands[1])
 }
 
-// convertMod converts an ONNX Mod node to GoMLX.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__Mod.html
-//
-// The fmod attribute (default 0) controls the behavior:
-//   - fmod=1: C-style fmod — the result has the same sign as the dividend.
-//     This maps directly to GoMLX's Mod/Rem.
-//   - fmod=0: Python-style modulo — the result has the same sign as the divisor.
-func (m *Model) convertMod(node *protos.NodeProto, inputs []*Node) *Node {
-	fmod := GetIntAttrOr(node, "fmod", 0)
-
-	operands := onnxImplicitExpansion([]*Node{inputs[0], inputs[1]})
-	lhs, rhs := operands[0], operands[1]
-	lhs, rhs = m.checkOrPromoteDTypes(lhs, rhs)
-
-	r := Mod(lhs, rhs)
-	if fmod == 1 {
-		return r
-	}
-
-	// fmod=0: adjust C-style remainder to Python-style modulo.
-	// r and rhs have different signs exactly when r*rhs < 0;
-	// this also correctly skips adjustment when r == 0.
-	zero := ScalarZero(r.Graph(), r.DType())
-	needsAdjust := LessThan(Mul(r, rhs), zero)
-	return Where(needsAdjust, Add(r, rhs), r)
-}
-
-// convertMatMul handles dtype promotion before matrix multiplication.
+// convertMatMul handles dtype promotion and dynamic batch/contracting axis alignment
+// before matrix multiplication.
 // Dtype mismatches are handled based on the Model's dtype promotion config.
 func (m *Model) convertMatMul(lhs, rhs *Node) *Node {
 	lhs, rhs = m.checkOrPromoteDTypes(lhs, rhs)
+	if lhs.Shape().IsDynamic() || rhs.Shape().IsDynamic() {
+		lhs, rhs = alignDynamicMatMulOperands(lhs, rhs)
+	}
 	return MatMul(lhs, rhs)
+}
+
+func alignDynamicMatMulOperands(lhs, rhs *Node) (*Node, *Node) {
+	if lhs.Rank() == 0 || rhs.Rank() == 0 {
+		return lhs, rhs
+	}
+	// Align contracting axis (last axis of lhs, second-to-last axis of rhs or axis 0 for 1D rhs).
+	lhsContract := lhs.Rank() - 1
+	rhsContract := max(rhs.Rank()-2, 0)
+	lDim := lhs.Shape().Dim(lhsContract)
+	rDim := rhs.Shape().Dim(rhsContract)
+	if lDim == shapes.DynamicDim && rDim >= 0 {
+		specs := DimensionSpecsFor(lhs)
+		specs[lhsContract] = StaticDim(rDim)
+		lhs = DynamicReshape(lhs, specs...)
+	} else if rDim == shapes.DynamicDim && lDim >= 0 {
+		specs := DimensionSpecsFor(rhs)
+		specs[rhsContract] = StaticDim(lDim)
+		rhs = DynamicReshape(rhs, specs...)
+	} else if lDim == shapes.DynamicDim && rDim == shapes.DynamicDim &&
+		lhs.Shape().AxisName(lhsContract) != rhs.Shape().AxisName(rhsContract) {
+		shared := shapes.UniqueAxisName("#onnx_matmul_k")
+		lSpecs := DimensionSpecsFor(lhs)
+		lSpecs[lhsContract] = NamedDynamicDim(shared, DimensionSize(lhs, lhsContract))
+		lhs = DynamicReshape(lhs, lSpecs...)
+		rSpecs := DimensionSpecsFor(rhs)
+		rSpecs[rhsContract] = NamedDynamicDim(shared, DimensionSize(rhs, rhsContract))
+		rhs = DynamicReshape(rhs, rSpecs...)
+	}
+
+	// Align overlapping batch axes when both operands are at least 2D.
+	if lhs.Rank() < 2 || rhs.Rank() < 2 {
+		return lhs, rhs
+	}
+	commonBatch := max(min(lhs.Rank(), rhs.Rank())-2, 0)
+	if commonBatch == 0 {
+		return lhs, rhs
+	}
+	lSpecs := DimensionSpecsFor(lhs)
+	rSpecs := DimensionSpecsFor(rhs)
+	needLhsBcast, needRhsBcast := false, false
+	for i := range commonBatch {
+		lAxis := lhs.Rank() - 2 - commonBatch + i
+		rAxis := rhs.Rank() - 2 - commonBatch + i
+		ld := lhs.Shape().Dim(lAxis)
+		rd := rhs.Shape().Dim(rAxis)
+		if ld >= 0 && rd >= 0 {
+			continue
+		}
+		if ld == 1 || rd == 1 {
+			continue
+		}
+		if ld == shapes.DynamicDim && rd == shapes.DynamicDim {
+			if lhs.Shape().AxisName(lAxis) == rhs.Shape().AxisName(rAxis) {
+				continue
+			}
+			lSize := DimensionSize(lhs, lAxis)
+			rSize := DimensionSize(rhs, rAxis)
+			size := Where(Equal(lSize, Scalar(lSize.Graph(), lSize.DType(), 1)), rSize, lSize)
+			spec := NamedDynamicDim(shapes.UniqueAxisName("#onnx_matmul_b"), size)
+			lSpecs[lAxis] = spec
+			rSpecs[rAxis] = spec
+			needLhsBcast, needRhsBcast = true, true
+		} else if ld == shapes.DynamicDim {
+			lSpecs[lAxis] = StaticDim(rd)
+			needLhsBcast = true
+		} else {
+			rSpecs[rAxis] = StaticDim(ld)
+			needRhsBcast = true
+		}
+	}
+	if needLhsBcast {
+		lhs = broadcastWithSpecs(lhs, lSpecs)
+	}
+	if needRhsBcast {
+		rhs = broadcastWithSpecs(rhs, rSpecs)
+	}
+	return lhs, rhs
 }
 
 // convertClip converts a ONNX node to a GoMLX node.
@@ -187,6 +203,46 @@ func (m *Model) convertClip(_ *protos.NodeProto, inputs []*Node) *Node {
 	return m.convertBinaryOp(Min, inputs[2], m.convertBinaryOp(Max, inputs[0], inputs[1]))
 }
 
+// convertLeakyRelu converts an ONNX LeakyRelu node to a GoMLX node.
+//
+// See ONNX documentation in:
+// https://onnx.ai/onnx/operators/onnx__LeakyRelu.html
+func (m *Model) convertLeakyRelu(node *protos.NodeProto, inputs []*Node) *Node {
+	alpha := float64(GetFloatAttrOr(node, "alpha", 0.01))
+	x := m.onnxImplicitFloatPromotion(inputs[0])
+	return activation.LeakyReluWith(x, alpha)
+}
+
+// convertHardSigmoid converts an ONNX HardSigmoid node to a GoMLX node.
+//
+// See ONNX documentation in:
+// https://onnx.ai/onnx/operators/onnx__HardSigmoid.html
+func (m *Model) convertHardSigmoid(node *protos.NodeProto, inputs []*Node) *Node {
+	alpha := float64(GetFloatAttrOr(node, "alpha", 0.2))
+	beta := float64(GetFloatAttrOr(node, "beta", 0.5))
+	x := m.onnxImplicitFloatPromotion(inputs[0])
+	return activation.HardSigmoidWith(x, alpha, beta)
+}
+
+// convertSelu converts an ONNX Selu node to a GoMLX node.
+//
+// See ONNX documentation in:
+// https://onnx.ai/onnx/operators/onnx__Selu.html
+func (m *Model) convertSelu(node *protos.NodeProto, inputs []*Node) *Node {
+	alpha := float64(GetFloatAttrOr(node, "alpha", float32(activation.SeluAlpha)))
+	gamma := float64(GetFloatAttrOr(node, "gamma", float32(activation.SeluScale)))
+	x := m.onnxImplicitFloatPromotion(inputs[0])
+	// ONNX attributes are float32; nearby values are still distinct parameters.
+	if alpha == float64(float32(activation.SeluAlpha)) && gamma == float64(float32(activation.SeluScale)) {
+		return activation.Selu(x)
+	}
+	xWhere := Where(GreaterThan(x, ScalarZero(x.Graph(), x.DType())),
+		x,
+		MulScalar(MinusOne(Exp(x)), alpha),
+	)
+	return MulScalar(xWhere, gamma)
+}
+
 // convertWhere converts a ONNX node to a GoMLX node.
 //
 // See ONNX documentation in:
@@ -202,16 +258,27 @@ func (m *Model) convertWhere(node *protos.NodeProto, inputs []*Node) *Node {
 	return output
 }
 
+// convertElu converts an ONNX Elu node to a GoMLX node.
+//
+//	f(x) = x                  for x >= 0
+//	f(x) = alpha * (exp(x)-1) for x < 0
+//
+// See ONNX documentation in:
+// https://onnx.ai/onnx/operators/onnx__Elu.html
+func (m *Model) convertElu(node *protos.NodeProto, inputs []*Node) *Node {
+	alpha := float64(GetFloatAttrOr(node, "alpha", 1.0))
+	x := m.onnxImplicitFloatPromotion(inputs[0])
+	zero := ScalarZero(x.Graph(), x.DType())
+	return Where(GreaterOrEqual(x, zero), x, MulScalar(Expm1(x), alpha))
+}
+
 // onnxWhere implements ONNX implicit broadcasting rules.
 // inputs is a tuple with (cond, onTrue, onFalse) values.
 func (m *Model) onnxWhere(inputs []*Node) *Node {
-	// Broadcast according to ONNX rules.
-	inputs = onnxBroadcastToCommonShape(inputs)
-
-	cond, onTrue, onFalse := inputs[0], inputs[1], inputs[2]
-	onTrue, onFalse = m.checkOrPromoteDTypes(onTrue, onFalse)
-
-	return Where(cond, onTrue, onFalse)
+	cond := inputs[0]
+	onTrue, onFalse := m.checkOrPromoteDTypes(inputs[1], inputs[2])
+	bcast := runtimeBroadcast([]*Node{cond, onTrue, onFalse})
+	return Where(bcast[0], bcast[1], bcast[2])
 }
 
 ////////////////////////////////////////////////////////////////////
@@ -359,11 +426,21 @@ func convertConstant(m *Model, node *protos.NodeProto, g *Graph) *Node {
 	return Const(g, tensor)
 }
 
-// convertGather converts a ONNX node to a GoMLX node.
+// convertGather converts an ONNX Gather node to a GoMLX node.
+// When gathering statically known dimensions from a Shape(x) node via constant indices,
+// it folds directly to a GoMLX Constant node even if other axes of x are dynamic.
+//
+// convertedOutputs maps ONNX value names (graph inputs, variables, and node outputs)
+// to their converted GoMLX *[Node]. It is seeded with the graph inputs and populated
+// as nodes are converted.
 //
 // See ONNX documentation in:
 // https://onnx.ai/onnx/operators/onnx__Gather.html
-func convertGather(node *protos.NodeProto, inputs []*Node) *Node {
+func convertGather(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
+	if _, constT, hasDynamic, handled := m.inspectGatherFromShape(node, convertedOutputs); handled && !hasDynamic && constT != nil {
+		defer constT.FinalizeAll()
+		return ConstTensor(inputs[0].Graph(), constT)
+	}
 	axis := GetIntAttrOr(node, "axis", 0)
 	gatherAxis := MustAdjustAxis(axis, inputs[0])
 	if gatherAxis >= inputs[0].Rank() || gatherAxis < 0 {
@@ -372,20 +449,24 @@ func convertGather(node *protos.NodeProto, inputs []*Node) *Node {
 	return onnxGather(inputs[0], inputs[1], gatherAxis)
 }
 
-// normalizeNegativeIndices converts negative indices to positive ones by adding the axis size.
+// normalizeNegativeIndicesForAxis converts negative indices to positive ones by adding data's size along axis.
 // ONNX allows negative indices where -1 means the last element, -2 the second-to-last, etc.
-func normalizeNegativeIndices(indices *Node, axisSize int) *Node {
+func normalizeNegativeIndicesForAxis(data, indices *Node, axis int) *Node {
 	g := indices.Graph()
 	zero := ScalarZero(g, indices.DType())
-	axisSizeNode := Scalar(g, indices.DType(), axisSize)
+	var axisSizeNode *Node
+	if axisSize := data.Shape().Dim(axis); axisSize >= 0 {
+		axisSizeNode = Scalar(g, indices.DType(), axisSize)
+	} else {
+		axisSizeNode = ConvertDType(DimensionSize(data, axis), indices.DType())
+	}
 	isNegative := LessThan(indices, zero)
 	return Where(isNegative, Add(indices, axisSizeNode), indices)
 }
 
 func onnxGather(data, indices *Node, gatherAxis int) *Node {
 	// Normalize negative indices: ONNX allows -1 for last element, -2 for second-to-last, etc.
-	axisSize := data.Shape().Dim(gatherAxis)
-	normalizedIndices := normalizeNegativeIndices(indices, axisSize)
+	normalizedIndices := normalizeNegativeIndicesForAxis(data, indices, gatherAxis)
 
 	expandedIndices := ExpandAxes(normalizedIndices, -1)
 	if gatherAxis == 0 {
@@ -478,6 +559,8 @@ func onnxGatherND(data, indices *Node, batchDims int) *Node {
 		exceptions.Panicf("GatherND: batch_dims=%d not yet supported (only batch_dims=0 is implemented)", batchDims)
 	}
 
+	indices = normalizeNDIndices(data, indices)
+
 	// GoMLX's Gather function already handles the GatherND semantics for batch_dims=0:
 	// - indices has shape [i0, i1, ..., im, indexDepth]
 	// - it gathers slices from data using the last dimension of indices as multi-dimensional indices
@@ -508,100 +591,49 @@ func convertGatherElements(node *protos.NodeProto, inputs []*Node) *Node {
 
 func onnxGatherElements(data *Node, indices *Node, gatherAxis int) *Node {
 	indicesDims := indices.Shape().Dimensions
-	indicesSize := indices.Shape().Size()
 	for axis, dim := range indicesDims {
-		if axis != gatherAxis && dim != data.Shape().Dim(axis) {
-			exceptions.Panicf("Gather(data=%s, indices=%s, gatherAxis=%d): data and indices must have the same shape except on the gather axis, but axis #%d are different", data.Shape(), indices.Shape(), gatherAxis, axis)
+		dDim := data.Shape().Dim(axis)
+		if axis != gatherAxis && dim >= 0 && dDim >= 0 && dim > dDim {
+			exceptions.Panicf("GatherElements(data=%s, indices=%s, gatherAxis=%d): indices dimension on axis #%d (%d) exceeds data (%d)",
+				data.Shape(), indices.Shape(), gatherAxis, axis, dim, dDim)
 		}
+	}
+	if slices.Contains(indicesDims, 0) {
+		if indices.Shape().IsDynamic() {
+			return DynamicBroadcastInDim(ScalarZero(data.Graph(), data.DType()), nil, DimensionSpecsFor(indices)...)
+		}
+		return BroadcastToDims(ScalarZero(data.Graph(), data.DType()), indicesDims...)
 	}
 
 	// Normalize negative indices: ONNX allows -1 for last element, -2 for second-to-last, etc.
-	axisSize := data.Shape().Dim(gatherAxis)
-	normalizedIndices := normalizeNegativeIndices(indices, axisSize)
+	normalizedIndices := normalizeNegativeIndicesForAxis(data, indices, gatherAxis)
 
-	// fullIndicesParts is a slice with one value per axis of the data to gather.
-	// Each part will be shaped [indicesSize, 1], and it will eventually be concatenated
-	// to shape [indicesSize, <data.Rank()>].
-	fullIndicesParts := make([]*Node, 0, data.Rank())
-	iotaShape := indices.Shape().Clone()
-	iotaShape.Dimensions = append(iotaShape.Dimensions, 1)
+	specs := DimensionSpecsFor(indices)
+	parts := make([]*Node, data.Rank())
 	g := data.Graph()
 	for axis := range data.Rank() {
-		var part *Node
 		if axis == gatherAxis {
-			// On the gatherAxis, the index is the one given by the caller.
-			part = Reshape(normalizedIndices, indicesSize, 1)
+			parts[axis] = DynamicReshape(normalizedIndices, specs...)
 		} else {
-			// On all axes that we are not gathering, the indices are the same in input and output.
-			part = Iota(g, iotaShape, axis)
-			part = Reshape(part, indicesSize, 1)
+			parts[axis] = DynamicIota(g, indices.DType(), axis, specs...)
 		}
-		fullIndicesParts = append(fullIndicesParts, part)
 	}
-	fullIndices := Concatenate(fullIndicesParts, -1)
-	output := Reshape(Gather(data, fullIndices), indicesDims...)
-	return output
+	fullIndices := Stack(parts, -1)
+	return Gather(data, fullIndices)
 }
 
-// convertShape converts a ONNX node to a GoMLX node.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__Shape.html
-func convertShape(node *protos.NodeProto, inputs []*Node) *Node {
-	shape := inputs[0].Shape()
-	start := GetIntAttrOr(node, "start", 0)
-	if start < 0 {
-		start = shape.Rank() + start
-	}
-	end := GetIntAttrOr(node, "end", 0)
-	if end == 0 {
-		end = shape.Rank()
-	} else if end < 0 {
-		end = shape.Rank() + end
-	}
-	dims := sliceMap(shape.Dimensions[start:end], func(dim int) int64 { return int64(dim) })
-	g := inputs[0].Graph()
-	return Const(g, dims)
-}
-
-// convertSize converts an ONNX Size node to a GoMLX constant.
+// convertSize converts an ONNX Size node to a GoMLX scalar int64 node.
 // Size returns the total number of elements of the input tensor as a scalar int64.
 //
 // See ONNX documentation in:
 // https://onnx.ai/onnx/operators/onnx__Size.html
 func convertSize(inputs []*Node) *Node {
 	shape := inputs[0].Shape()
-	for _, d := range shape.Dimensions {
-		if d < 0 {
-			exceptions.Panicf("Size: input has dynamic dimension, cannot compute static size: %s", shape)
-		}
+	if shape.IsDynamic() {
+		return ReduceMultiply(DynamicShape(inputs[0]))
 	}
 	size := int64(shape.Size())
 	return Const(inputs[0].Graph(), size)
-}
-
-// convertFlatten converts a ONNX node to a GoMLX node.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__Flatten.html
-func convertFlatten(node *protos.NodeProto, inputs []*Node) *Node {
-	operand := inputs[0]
-	splitAxis := GetIntAttrOr(node, "axis", 1)
-	splitAxis = MustAdjustAxis(splitAxis, operand)
-	return onnxFlatten(operand, splitAxis)
-}
-
-// onnxFlatten implements the corresponding ONNX operation.
-func onnxFlatten(operand *Node, splitAxis int) *Node {
-	outerDim, innerDim := 1, 1
-	for axis, dim := range operand.Shape().Dimensions {
-		if axis < splitAxis {
-			outerDim *= dim
-		} else {
-			innerDim *= dim
-		}
-	}
-	return Reshape(operand, outerDim, innerDim)
 }
 
 // convertConcat converts a ONNX node to a GoMLX node.
@@ -622,16 +654,120 @@ func (m *Model) convertConcat(node *protos.NodeProto, inputs []*Node) *Node {
 			}
 		}
 	}
+	inputs = alignConcatOperands(inputs, axis)
 	return Concatenate(inputs, axis)
+}
+
+func alignConcatOperands(inputs []*Node, concatAxis int) []*Node {
+	if len(inputs) <= 1 {
+		return inputs
+	}
+	hasDynamic := false
+	for _, inp := range inputs {
+		if inp.Shape().IsDynamic() {
+			hasDynamic = true
+			break
+		}
+	}
+	if !hasDynamic {
+		return inputs
+	}
+	rank := inputs[0].Rank()
+	cAxis := MustAdjustAxis(concatAxis, inputs[0])
+	staticDim := make([]int, rank)
+	sharedDynName := make([]string, rank)
+	forceRename := make([]bool, rank)
+	for d := range rank {
+		staticDim[d] = shapes.DynamicDim
+		if d == cAxis {
+			continue
+		}
+		for _, inp := range inputs {
+			if inp.Rank() != rank {
+				return inputs
+			}
+			dim := inp.Shape().Dim(d)
+			if dim >= 0 {
+				staticDim[d] = dim
+			} else {
+				name := inp.Shape().AxisName(d)
+				if sharedDynName[d] == "" {
+					sharedDynName[d] = name
+				} else if u, err := shapes.UnifyAxisName(sharedDynName[d], name); err == nil {
+					sharedDynName[d] = u
+				} else {
+					forceRename[d] = true
+				}
+			}
+		}
+		if forceRename[d] && staticDim[d] < 0 {
+			sharedDynName[d] = shapes.UniqueAxisName("#onnx_concat")
+		}
+	}
+	aligned := slices.Clone(inputs)
+	for i, inp := range aligned {
+		if !inp.Shape().IsDynamic() {
+			continue
+		}
+		specs := DimensionSpecsFor(inp)
+		changed := false
+		for d := range rank {
+			if d == cAxis || inp.Shape().Dim(d) >= 0 {
+				continue
+			}
+			if staticDim[d] >= 0 {
+				specs[d] = StaticDim(staticDim[d])
+				changed = true
+			} else if forceRename[d] && inp.Shape().AxisName(d) != sharedDynName[d] {
+				specs[d] = NamedDynamicDim(sharedDynName[d], DimensionSize(inp, d))
+				changed = true
+			}
+		}
+		if changed {
+			aligned[i] = DynamicReshape(inp, specs...)
+		}
+	}
+	return aligned
 }
 
 // convertSoftmax converts a ONNX node to a GoMLX node.
 //
 // See ONNX documentation in:
 // https://onnx.ai/onnx/operators/onnx__Softmax.html
-func convertSoftmax(node *protos.NodeProto, inputs []*Node) *Node {
-	axis := GetIntAttrOr(node, "axis", -1)
-	return Softmax(inputs[0], axis)
+func convertSoftmax(m *Model, node *protos.NodeProto, inputs []*Node) *Node {
+	x := m.onnxImplicitFloatPromotion(inputs[0])
+	if m.GetOpsetVersion(13) >= 13 {
+		return Softmax(x, GetIntAttrOr(node, "axis", -1))
+	}
+	return coerce2DForLegacySoftmax(x, GetIntAttrOr(node, "axis", 1), "Softmax", func(flat *Node) *Node {
+		return Softmax(flat, 1)
+	})
+}
+
+// convertLogSoftmax converts an ONNX LogSoftmax node to a GoMLX node.
+//
+// See ONNX documentation in:
+// https://onnx.ai/onnx/operators/onnx__LogSoftmax.html
+func convertLogSoftmax(m *Model, node *protos.NodeProto, inputs []*Node) *Node {
+	x := m.onnxImplicitFloatPromotion(inputs[0])
+	if m.GetOpsetVersion(13) >= 13 {
+		return LogSoftmax(x, GetIntAttrOr(node, "axis", -1))
+	}
+	return coerce2DForLegacySoftmax(x, GetIntAttrOr(node, "axis", 1), "LogSoftmax", func(flat *Node) *Node {
+		return LogSoftmax(flat, 1)
+	})
+}
+
+func coerce2DForLegacySoftmax(x *Node, axis int, opName string, fn func(*Node) *Node) *Node {
+	if axis < 0 {
+		axis += x.Rank()
+	}
+	if axis < 0 || axis > x.Rank() {
+		exceptions.Panicf("%s: axis %d out of range for rank %d", opName, axis, x.Rank())
+	}
+	flat := onnxFlatten(x, axis)
+	out := fn(flat)
+	return DynamicReshape(out, DimensionSpecsFor(x)...)
 }
 
 // convertCast converts a ONNX node to a GoMLX node.
@@ -715,7 +851,7 @@ func (m *Model) convertGemm(node *protos.NodeProto, inputs []*Node) *Node {
 
 // convertEinsum converts an ONNX Einsum op to GoMLX's Einsum.
 // ONNX Einsum supports N operands, but GoMLX only supports exactly 2.
-func convertEinsum(node *protos.NodeProto, inputs []*Node) *Node {
+func (m *Model) convertEinsum(node *protos.NodeProto, inputs []*Node) *Node {
 	equation := GetStringAttrOr(node, "equation", "")
 	if equation == "" {
 		exceptions.Panicf("Einsum node %q missing required 'equation' attribute", node.Name)
@@ -724,7 +860,9 @@ func convertEinsum(node *protos.NodeProto, inputs []*Node) *Node {
 		exceptions.Panicf("Einsum node %q has %d inputs, but GoMLX only supports exactly 2 operands",
 			node.Name, len(inputs))
 	}
-	return Einsum(equation, inputs[0], inputs[1])
+	lhs, rhs := m.checkOrPromoteDTypes(inputs[0], inputs[1])
+	equation, aligned := expandEinsum(equation, []*Node{lhs, rhs})
+	return Einsum(equation, aligned[0], aligned[1])
 }
 
 ////////////////////////////////////////////////////////////////////
@@ -764,10 +902,7 @@ func tensorToFloat64s(t *tensors.Tensor) []float64 {
 func (m *Model) convertPow(convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
 	// defaultPow returns the generic Pow function:
 	defaultPow := func() *Node {
-		operands := onnxImplicitExpansion([]*Node{inputs[0], inputs[1]})
-		lhs, rhs := operands[0], operands[1]
-		lhs, rhs = m.checkOrPromoteDTypes(lhs, rhs)
-		return Pow(lhs, rhs)
+		return m.convertBinaryOp(Pow, inputs[0], inputs[1])
 	}
 	exponentNode := node.Input[1]
 	exponentT, err := m.materializeConstantExpression(exponentNode, convertedOutputs)
@@ -862,204 +997,6 @@ func convertUnsqueeze(m *Model, convertedOutputs map[string]*Node, node *protos.
 		axes = tensorToInts(axesT)
 	}
 	return ExpandAxes(inputs[0], axes...)
-}
-
-// convertSlice converts a ONNX node to a GoMLX node.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__Slice.html
-func convertSlice(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
-	if len(inputs) < 3 {
-		exceptions.Panicf("Slice requires at least 3 inputs, got %d in node %s", len(inputs), NodeToString(node))
-	}
-
-	operand := inputs[0]
-	rank := operand.Rank()
-
-	startsT, err := m.materializeConstantExpression(node.Input[1], convertedOutputs)
-	if err != nil {
-		panic(errors.WithMessagef(err, "while converting 'starts' for node %s", NodeToString(node)))
-	}
-	inputStarts := tensorToInts(startsT)
-
-	endsT, err := m.materializeConstantExpression(node.Input[2], convertedOutputs)
-	if err != nil {
-		panic(errors.WithMessagef(err, "while converting 'ends' for node %s", NodeToString(node)))
-	}
-	inputEnds := tensorToInts(endsT)
-
-	// optional axes param
-	var inputAxes []int
-	if len(inputs) > 3 {
-		axesT, err := m.materializeConstantExpression(node.Input[3], convertedOutputs)
-		if err != nil {
-			panic(errors.WithMessagef(err, "while converting 'axes' for node %s", NodeToString(node)))
-		}
-		inputAxes = tensorToInts(axesT)
-	} else {
-		// default values according to spec
-		inputAxes = make([]int, rank)
-		for i := range rank {
-			inputAxes[i] = i
-		}
-	}
-
-	// optional steps param
-	var inputSteps []int
-	if len(inputs) > 4 {
-		stepsT, err := m.materializeConstantExpression(node.Input[4], convertedOutputs)
-		if err != nil {
-			panic(errors.WithMessagef(err, "while converting 'steps' for node %s", NodeToString(node)))
-		}
-		inputSteps = tensorToInts(stepsT)
-	} else {
-		// default steps according to spec
-		inputSteps = make([]int, len(inputStarts))
-		for i := range inputSteps {
-			inputSteps[i] = 1
-		}
-	}
-
-	min := func(a, b int) int {
-		if a < b {
-			return a
-		}
-		return b
-	}
-	max := func(a, b int) int {
-		if a > b {
-			return a
-		}
-		return b
-	}
-
-	effectiveStarts := make([]int, rank)
-	effectiveEnds := make([]int, rank)
-	effectiveSteps := make([]int, rank)
-
-	for i := range rank {
-		effectiveStarts[i] = 0
-		effectiveEnds[i] = operand.Shape().Dim(i)
-		effectiveSteps[i] = 1
-	}
-
-	normalizedAxes := make([]int, len(inputAxes))
-	for i, axis := range inputAxes {
-		if axis < 0 {
-			normalizedAxes[i] = axis + rank
-		} else {
-			normalizedAxes[i] = axis
-		}
-
-		if normalizedAxes[i] < 0 || normalizedAxes[i] >= rank {
-			exceptions.Panicf("axis %d is out of bounds for tensor of rank %d in node %s",
-				inputAxes[i], rank, NodeToString(node))
-		}
-	}
-
-	// Process each specified axis to override the effective values
-	for i := range normalizedAxes {
-		axis := normalizedAxes[i]
-		start := inputStarts[i]
-		end := inputEnds[i]
-		step := inputSteps[i]
-		dimSize := operand.Shape().Dim(axis)
-
-		// Validate step is not zero
-		if step == 0 {
-			panic(errors.Errorf("step cannot be 0 for axis %d in node %s", axis, NodeToString(node)))
-		}
-
-		// Handle negative start and end indices by adding dimension size
-		if start < 0 {
-			start += dimSize
-		}
-		if end < 0 {
-			end += dimSize
-		}
-
-		if step > 0 {
-			// Positive stepping
-			// start clamped to [0, dimSize]
-			// end clamped to [0, dimSize]
-			start = max(0, min(start, dimSize))
-			end = max(0, min(end, dimSize))
-		} else {
-			// Negative stepping (step < 0)
-			// start clamped to [0, dimSize-1]
-			// end clamped to [-1, dimSize-1]
-			start = max(0, min(start, dimSize-1))
-			end = max(-1, min(end, dimSize-1))
-		}
-
-		effectiveStarts[axis] = start
-		effectiveEnds[axis] = end
-		effectiveSteps[axis] = step
-	}
-
-	// Check if any axis produces an empty slice (start >= end for positive step,
-	// or start <= end for negative step). Per the ONNX spec, this should produce
-	// a zero-length result along that axis, but GoMLX's Slice doesn't support
-	// start == dimSize, so we handle it here.
-	emptySlice := false
-	outputDims := make([]int, rank)
-	for i := range rank {
-		start := effectiveStarts[i]
-		end := effectiveEnds[i]
-		step := effectiveSteps[i]
-		if step > 0 {
-			if start >= end {
-				emptySlice = true
-				outputDims[i] = 0
-			} else {
-				outputDims[i] = (end - start + step - 1) / step
-			}
-		} else {
-			if start <= end {
-				emptySlice = true
-				outputDims[i] = 0
-			} else {
-				outputDims[i] = (start - end + (-step) - 1) / (-step)
-			}
-		}
-	}
-	if emptySlice {
-		return Zeros(operand.Graph(), shapes.Make(operand.DType(), outputDims...))
-	}
-
-	specs := make([]SliceAxisSpec, rank)
-	for i := range rank {
-		specs[i] = AxisRange(effectiveStarts[i], effectiveEnds[i]).Stride(effectiveSteps[i])
-	}
-
-	return Slice(operand, specs...)
-}
-
-// convertReshape converts a ONNX node to a GoMLX node.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__Reshape.html
-func convertReshape(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
-	operand := inputs[0]
-	if !inputs[1].DType().IsInt() {
-		exceptions.Panicf("shape must be integer, got %s for node %s", inputs[1].DType(), NodeToString(node))
-	}
-	allowZero := GetIntAttrOr(node, "allowZero", 0)
-
-	dimsT, err := m.materializeConstantExpression(node.Input[1], convertedOutputs)
-	if err != nil {
-		panic(errors.WithMessagef(err, "while converting 'shape' for node %s", NodeToString(node)))
-	}
-	dims := tensorToInts(dimsT)
-	if allowZero == 0 {
-		// If new shape dim is 0, copy over from previous shape.
-		for newAxis, dim := range dims {
-			if dim == 0 && newAxis < operand.Rank() {
-				dims[newAxis] = operand.Shape().Dim(newAxis) // Copy over dimension from previous shape.
-			}
-		}
-	}
-	return Reshape(inputs[0], dims...)
 }
 
 // convertReduceMean converts a ONNX node to a GoMLX node.
@@ -1162,6 +1099,63 @@ func convertReduceL2(m *Model, convertedOutputs map[string]*Node, node *protos.N
 	}
 }
 
+// convertReduceLogSumExp converts an ONNX ReduceLogSumExp node to a numerically stable GoMLX subgraph.
+//
+//	log(sum(exp(x))) = m + log(sum(exp(x - m))), where m = max(x)
+//
+// See ONNX documentation in:
+// https://onnx.ai/onnx/operators/onnx__ReduceLogSumExp.html
+func convertReduceLogSumExp(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
+	operand := m.onnxImplicitFloatPromotion(inputs[0])
+	keepDims := GetIntAttrOr(node, "keepdims", 1) > 0
+	noOpIfEmpty := GetIntAttrOr(node, "noop_with_empty_axes", 0) > 0
+
+	var axes []int
+	if len(inputs) > 1 && inputs[1] != nil {
+		if !inputs[1].DType().IsInt() {
+			exceptions.Panicf("ReduceLogSumExp: axes must be integer, got %s for node %s", inputs[1].DType(), NodeToString(node))
+		}
+		axesT, err := m.materializeConstantExpression(node.Input[1], convertedOutputs)
+		if err != nil {
+			panic(errors.WithMessagef(err, "while converting 'axes' for ReduceLogSumExp node %s", NodeToString(node)))
+		}
+		axes = tensorToInts(axesT)
+	}
+	axesFromAttr := GetIntsAttrOr(node, "axes", nil)
+	if len(axesFromAttr) > 0 {
+		if len(axes) > 0 {
+			exceptions.Panicf("ReduceLogSumExp(operand, [axes]): axes and axes attribute cannot be used together for node %s", NodeToString(node))
+		}
+		axes = axesFromAttr
+	}
+	for i, axis := range axes {
+		axes[i] = MustAdjustAxis(axis, operand)
+	}
+
+	if len(axes) == 0 {
+		if noOpIfEmpty {
+			return Identity(operand)
+		}
+		axes = make([]int, operand.Rank())
+		for i := range axes {
+			axes[i] = i
+		}
+	}
+	if operand.Rank() == 0 {
+		return Identity(operand)
+	}
+
+	maxKeep := StopGradient(ReduceAndKeep(operand, ReduceMax, axes...))
+	// Guard -Inf - (-Inf) = NaN when all elements along the reduced axes are -Inf.
+	safeMax := Where(IsFinite(maxKeep), maxKeep, ScalarZero(operand.Graph(), operand.DType()))
+	sumExpKeep := ReduceAndKeep(Exp(Sub(operand, safeMax)), ReduceSum, axes...)
+	res := Add(safeMax, Log(sumExpKeep))
+	if !keepDims {
+		return Squeeze(res, axes...)
+	}
+	return res
+}
+
 // convertReduce is a generic helper for reduce operations.
 // It handles axes parsing from inputs or attributes, keepdims, and noop_with_empty_axes.
 func convertReduce(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node,
@@ -1218,118 +1212,6 @@ func convertReduce(m *Model, convertedOutputs map[string]*Node, node *protos.Nod
 	}
 }
 
-// convertNonZero converts a ONNX node to a GoMLX node.
-//
-// NonZero returns the indices of elements that are non-zero.
-// Because the output shape is data-dependent, this operation requires the input
-// to be materializable as a constant expression at graph build time.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__NonZero.html
-func convertNonZero(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
-	g := inputs[0].Graph()
-
-	// NonZero output shape depends on data values, so we need to materialize the input
-	inputT, err := m.materializeConstantExpression(node.Input[0], convertedOutputs)
-	if err != nil {
-		panic(errors.WithMessagef(err, "NonZero requires input to be a constant expression (output shape is data-dependent) for node %s", NodeToString(node)))
-	}
-
-	// Compute nonzero indices
-	result := computeNonZero(inputT)
-	return Const(g, result)
-}
-
-// computeNonZero computes the indices of non-zero elements in a tensor.
-// Returns a tensor of shape (rank, numNonZero) where each column is an index tuple.
-func computeNonZero(t *tensors.Tensor) *tensors.Tensor {
-	shape := t.Shape()
-	rank := shape.Rank()
-
-	// Get a boolean mask of non-zero elements using flat data access.
-	var isNonZero []bool
-	t.ConstFlatData(func(flatAny any) {
-		isNonZero = nonZeroMaskAny(flatAny)
-	})
-
-	// Collect indices of non-zero elements using Shape.Iter().
-	var indices [][]int64
-	for flatIdx, elemIndices := range shape.Iter() {
-		if isNonZero[flatIdx] {
-			// Copy the indices since elemIndices is reused.
-			idx := make([]int64, rank)
-			for i, v := range elemIndices {
-				idx[i] = int64(v)
-			}
-			indices = append(indices, idx)
-		}
-	}
-
-	numNonZero := len(indices)
-
-	// Create output tensor of shape (rank, numNonZero)
-	// Each row contains the indices for one dimension.
-	if numNonZero == 0 {
-		// Return empty tensor of shape (rank, 0)
-		return tensors.FromShape(shapes.Make(dtypes.Int64, rank, 0))
-	}
-
-	// Transpose: from (numNonZero, rank) to (rank, numNonZero)
-	output := make([][]int64, rank)
-	for d := range rank {
-		output[d] = make([]int64, numNonZero)
-		for i := range numNonZero {
-			output[d][i] = indices[i][d]
-		}
-	}
-
-	return tensors.FromValue(output)
-}
-
-// nonZeroMask returns a boolean slice indicating which elements are non-zero.
-func nonZeroMask[T dtypes.Supported](values []T) []bool {
-	res := make([]bool, len(values))
-	var zero T
-	for i, v := range values {
-		res[i] = v != zero
-	}
-	return res
-}
-
-// nonZeroMaskAny converts a flat slice of any supported type to a boolean mask.
-func nonZeroMaskAny(valuesAny any) []bool {
-	switch values := valuesAny.(type) {
-	case []bool:
-		// For bool, true is non-zero.
-		res := make([]bool, len(values))
-		copy(res, values)
-		return res
-	case []float32:
-		return nonZeroMask(values)
-	case []float64:
-		return nonZeroMask(values)
-	case []int8:
-		return nonZeroMask(values)
-	case []int16:
-		return nonZeroMask(values)
-	case []int32:
-		return nonZeroMask(values)
-	case []int64:
-		return nonZeroMask(values)
-	case []uint8:
-		return nonZeroMask(values)
-	case []uint16:
-		return nonZeroMask(values)
-	case []uint32:
-		return nonZeroMask(values)
-	case []uint64:
-		return nonZeroMask(values)
-	default:
-		exceptions.Panicf("nonZeroMaskAny: unsupported type %T", valuesAny)
-		return nil
-	}
-}
-
 // convertConstantOfShape converts a ONNX node to a GoMLX node.
 //
 // See ONNX documentation in:
@@ -1346,7 +1228,11 @@ func convertConstantOfShape(m *Model, convertedOutputs map[string]*Node, node *p
 			err = errors.WithMessagef(err, "while converting ONNX %s", NodeToString(node))
 			panic(err)
 		}
-		valueN = Const(g, tensor)
+		if tensor.Size() != 1 {
+			exceptions.Panicf("ConstantOfShape 'value' attribute must have 1 element, got shape %s in %s",
+				tensor.Shape(), NodeToString(node))
+		}
+		valueN = Reshape(Const(g, tensor))
 	} else {
 		// Default per ONNX spec: scalar float32 zero
 		valueN = Scalar(g, dtypes.Float32, 0)
@@ -1356,16 +1242,22 @@ func convertConstantOfShape(m *Model, convertedOutputs map[string]*Node, node *p
 	if !dimsN.DType().IsInt() {
 		exceptions.Panicf("input (shape) must be integer, got %s for node %s", dimsN.DType(), NodeToString(node))
 	}
-
-	var dims []int // Default is a scalar.
-	if dimsN.Shape().Size() > 0 {
-		dimsT, err := m.materializeConstantExpression(node.Input[0], convertedOutputs)
-		if err != nil {
-			panic(errors.WithMessagef(err, "while converting 'shape' to a static value for node %s", NodeToString(node)))
-		}
-		dims = tensorToInts(dimsT)
+	if dimsN.Shape().IsDynamic() {
+		return runtimeConstantOfShape(valueN, dimsN, nil, nil)
 	}
-
+	if dimsN.Shape().Size() == 0 {
+		return valueN
+	}
+	dimsT, err := m.materializeConstantExpression(node.Input[0], convertedOutputs)
+	if err != nil {
+		knownDims, isKnown := reshapeTargetStaticDims(m, convertedOutputs, node.Input[0], dimsN.Shape().Dim(0))
+		return runtimeConstantOfShape(valueN, dimsN, knownDims, isKnown)
+	}
+	dims := tensorToInts(dimsT)
+	if slices.ContainsFunc(dims, func(d int) bool { return d < 0 }) {
+		knownDims, isKnown := reshapeTargetStaticDims(m, convertedOutputs, node.Input[0], dimsN.Shape().Dim(0))
+		return runtimeConstantOfShape(valueN, dimsN, knownDims, isKnown)
+	}
 	return BroadcastToDims(valueN, dims...)
 }
 
@@ -1379,13 +1271,21 @@ func convertExpand(m *Model, convertedOutputs map[string]*Node, node *protos.Nod
 	if !dimsN.DType().IsInt() {
 		exceptions.Panicf("input (shape) must be integer, got %s for node %s", dimsN.DType(), NodeToString(node))
 	}
+	if dimsN.Shape().IsDynamic() {
+		return runtimeExpand(operand, dimsN, nil, nil)
+	}
 	var dims []int // Default is a scalar.
 	if dimsN.Shape().Size() > 0 {
 		dimsT, err := m.materializeConstantExpression(node.Input[1], convertedOutputs)
 		if err != nil {
-			panic(errors.WithMessagef(err, "while converting 'shape' to a static value for node %s", NodeToString(node)))
+			knownDims, isKnown := reshapeTargetStaticDims(m, convertedOutputs, node.Input[1], dimsN.Shape().Dim(0))
+			return runtimeExpand(operand, dimsN, knownDims, isKnown)
 		}
 		dims = tensorToInts(dimsT)
+		if slices.ContainsFunc(dims, func(d int) bool { return d < 0 }) {
+			knownDims, isKnown := reshapeTargetStaticDims(m, convertedOutputs, node.Input[1], dimsN.Shape().Dim(0))
+			return runtimeExpand(operand, dimsN, knownDims, isKnown)
+		}
 	}
 
 	// Trivial cases first:
@@ -1408,6 +1308,17 @@ func convertExpand(m *Model, convertedOutputs map[string]*Node, node *protos.Nod
 		}
 		newDims = append(newDims, dims...)
 		dims = newDims
+	}
+	if operand.Shape().IsDynamic() {
+		specs := make([]DimensionSpec, len(dims))
+		for ii, dim := range dims {
+			if dim == 1 {
+				specs[ii] = DimensionSpecFor(operand, ii)
+			} else {
+				specs[ii] = StaticDim(dim)
+			}
+		}
+		return broadcastWithSpecs(operand, specs)
 	}
 	// Convert dimensions equal to 1 to whatever the original operand has.
 	for ii, dim := range dims {
@@ -1469,7 +1380,7 @@ func onnxTile(operand *Node, repeats []int) *Node {
 	return output
 }
 
-// convertTile converts a ONNX node to a GoMLX node.
+// convertRange converts an ONNX Range node to a GoMLX node.
 //
 // See ONNX documentation in:
 // https://onnx.ai/onnx/operators/onnx__Range.html
@@ -1480,21 +1391,15 @@ func convertRange(m *Model, convertedOutputs map[string]*Node, node *protos.Node
 		exceptions.Panicf("Range(scalar, limit, delta) all operands must have same scalar dtypes, got %s, %s, %s instead",
 			startN.Shape(), limitN.Shape(), deltaN.Shape())
 	}
-	startT, err := m.materializeConstantExpression(node.Input[0], convertedOutputs)
-	if err != nil {
-		panic(errors.WithMessagef(err, "while converting 'start' to a static value for node %s", NodeToString(node)))
-	}
-	limitT, err := m.materializeConstantExpression(node.Input[1], convertedOutputs)
-	if err != nil {
-		panic(errors.WithMessagef(err, "while converting 'limit' to a static value for node %s", NodeToString(node)))
-	}
-	deltaT, err := m.materializeConstantExpression(node.Input[2], convertedOutputs)
-	if err != nil {
-		panic(errors.WithMessagef(err, "while converting 'delta' to a static value for node %s", NodeToString(node)))
+	startT, errStart := m.materializeConstantExpression(node.Input[0], convertedOutputs)
+	limitT, errLimit := m.materializeConstantExpression(node.Input[1], convertedOutputs)
+	deltaT, errDelta := m.materializeConstantExpression(node.Input[2], convertedOutputs)
+	if errStart != nil || errLimit != nil || errDelta != nil {
+		return runtimeRange(startN, limitN, deltaN)
 	}
 
 	// Find the number of elements:
-	count := rangeCount(startN.Graph().Backend(), startT, limitT, deltaT)
+	count := max(rangeCount(startN.Graph().Backend(), startT, limitT, deltaT), 0)
 	g := startN.Graph()
 	dtype := startN.DType()
 
@@ -1504,7 +1409,17 @@ func convertRange(m *Model, convertedOutputs map[string]*Node, node *protos.Node
 	return output
 }
 
-func rangeCount(backend backends.Backend, start, limit, delta *tensors.Tensor) int {
+func runtimeRange(startN, limitN, deltaN *Node) *Node {
+	g := startN.Graph()
+	dtype := startN.DType()
+	amount := ConvertDType(Sub(limitN, startN), dtypes.Float64)
+	step := ConvertDType(deltaN, dtypes.Float64)
+	count := ConvertDType(MaxScalar(Ceil(Div(amount, step)), 0), dtypes.Int64)
+	indices := DynamicIota(g, dtype, 0, NamedDynamicDim(shapes.UniqueAxisName("#onnx_range"), count))
+	return Add(Mul(indices, deltaN), startN)
+}
+
+func rangeCount(backend compute.Backend, start, limit, delta *tensors.Tensor) int {
 	count := MustExecOnce(backend, func(start, limit, delta *Node) *Node {
 		amount := Sub(limit, start)
 		var count *Node
@@ -1620,58 +1535,6 @@ func convertTrilu(m *Model, convertedOutputs map[string]*Node, node *protos.Node
 	} else {
 		return TakeLowerTriangular(input, k)
 	}
-}
-
-// convertScatterND operator
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__ScatterND.html
-func convertScatterND(_ *Model, _ map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
-	// inputs
-	data := inputs[0]
-	indices := inputs[1]
-	updates := inputs[2]
-
-	// attributes
-	reduction := GetStringAttrOr(node, "reduction", "none")
-
-	r := data.Rank()
-	if !(r >= 1) {
-		exceptions.Panicf("ScatterND: data must have rank >= 1, got %d", r)
-	}
-
-	q := indices.Rank()
-	if !(q >= 1) {
-		exceptions.Panicf("ScatterND: indices must have rank >= 1, got %d", q)
-	}
-
-	v := q + r - indices.Shape().Dimensions[len(indices.Shape().Dimensions)-1] - 1
-
-	if updates.Rank() != v {
-		exceptions.Panicf("ScatterND: updates has wrong rank")
-	}
-
-	operand := Identity(data)
-	var output *Node
-	switch reduction {
-	case "add":
-		output = ScatterSum(operand, indices, updates, false, false)
-	case "mul":
-		exceptions.Panicf("ScatterMul has not been implemented yet")
-	case "max":
-		output = ScatterMax(operand, indices, updates, false, false)
-	case "min":
-		output = ScatterMin(operand, indices, updates, false, false)
-	case "none", "":
-		output = ScatterUpdate(operand, indices, updates, false, true)
-	default:
-		exceptions.Panicf("ScatterND: unrecognized reduction mode %q", reduction)
-	}
-
-	if output.Rank() < 1 {
-		exceptions.Panicf("ScatterND: output must have rank >= 1, got rank %d", output.Rank())
-	}
-	return output
 }
 
 ////////////////////////////////////////////////////////////////////
@@ -1851,7 +1714,7 @@ func convertConv(_ *Model, _ map[string]*Node, node *protos.NodeProto, inputs []
 	// why: cause onnx standard is [O, I, spatial...]
 	// but gomlx Conv accepts different orders by default in channels first/last mode
 	// e.g input as first kernel dim in channelsFirst mode. So we just specify the dimensions.
-	axes := backends.ConvolveAxesConfig{
+	axes := compute.ConvolveAxesConfig{
 		InputBatch:           0,
 		InputChannels:        1,
 		InputSpatial:         spatialAxes,
@@ -1890,221 +1753,6 @@ func convertConv(_ *Model, _ map[string]*Node, node *protos.NodeProto, inputs []
 		out = Add(out, b)
 	}
 	return out
-}
-
-// convertAveragePool converts an ONNX AveragePool node to a GoMLX node.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__AveragePool.html
-func convertAveragePool(_ *Model, _ map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
-	autoPad := GetStringAttrOr(node, "auto_pad", "NOTSET")
-	if autoPad != "NOTSET" {
-		exceptions.Panicf("AveragePool: support for attribute 'auto_pad' (%s) is not yet implemented", autoPad)
-	}
-	ceilMode := GetIntAttrOr(node, "ceil_mode", 0)
-	if ceilMode != 0 {
-		exceptions.Panicf("AveragePool: support for attribute 'ceil_mode' is not yet implemented")
-	}
-	countIncludePad := GetIntAttrOr(node, "count_include_pad", 0)
-	if countIncludePad != 0 {
-		// GoMLX MeanPool doesn't support including padding in the count.
-		exceptions.Panicf("AveragePool: support for attribute 'count_include_pad' is not yet implemented")
-	}
-	kernelShape := GetIntsAttrOr(node, "kernel_shape", nil)
-	strides := GetIntsAttrOr(node, "strides", nil)
-	pads := GetIntsAttrOr(node, "pads", nil)
-
-	x := inputs[0]
-
-	var paddings [][2]int
-	numSpatialDims := x.Rank() - 2
-	if pads != nil {
-		if len(pads) != 2*numSpatialDims {
-			exceptions.Panicf("invalid number of padding values: %d spatial axes, got %d padding values -- expected 2 pads per axis", numSpatialDims, len(pads))
-		}
-		for i := range numSpatialDims {
-			paddings = append(paddings, [2]int{pads[i], pads[i+numSpatialDims]})
-		}
-	}
-
-	pool := MeanPool(x).ChannelsAxis(timage.ChannelsFirst)
-	if kernelShape != nil {
-		pool = pool.WindowPerAxis(kernelShape...)
-	}
-	if strides != nil {
-		pool = pool.StridePerAxis(strides...)
-	}
-	if paddings != nil {
-		pool = pool.PaddingPerDim(paddings)
-	}
-	out := pool.Done()
-	return out
-}
-
-// convertPad converts an ONNX Pad node to a GoMLX node.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__Pad.html
-func convertPad(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
-	mode := GetStringAttrOr(node, "mode", "constant")
-	padsT, err := m.materializeConstantExpression(node.Input[1], convertedOutputs)
-	if err != nil {
-		panic(errors.WithMessagef(err, "while converting 'pads' for node %s", NodeToString(node)))
-	}
-	pads := tensorToInts(padsT)
-
-	x := inputs[0]
-
-	// Empty pads tensor (e.g., from a zero-sized constant) means no padding.
-	if len(pads) == 0 {
-		return x
-	}
-
-	rank := x.Rank()
-	if len(pads) != 2*rank {
-		exceptions.Panicf("invalid number of padding values: %d axes, got %d padding values -- expected 2 pads per axis", rank, len(pads))
-	}
-
-	switch mode {
-	case "constant":
-		var constantValueNode *Node
-		if len(inputs) > 2 {
-			constantValueNode = inputs[2]
-		} else {
-			constantValueNode = Scalar(x.Graph(), x.DType(), 0)
-		}
-		paddings := make([]backends.PadAxis, rank)
-		for i := range rank {
-			paddings[i] = backends.PadAxis{Start: pads[i], End: pads[i+rank]}
-		}
-		return Pad(x, constantValueNode, paddings...)
-
-	case "reflect":
-		return convertPadReflect(x, pads, rank)
-
-	default:
-		exceptions.Panicf("Pad: unsupported mode %q", mode)
-		return nil
-	}
-}
-
-// convertPadReflect implements ONNX reflect padding using Slice, Reverse, and Concatenate.
-//
-// Reflect padding mirrors values at the boundary, excluding the edge element itself.
-// For [a, b, c, d] with left=2, right=1: [c, b, a, b, c, d, c].
-func convertPadReflect(x *Node, pads []int, rank int) *Node {
-	result := x
-	for axis := range rank {
-		padStart := pads[axis]
-		padEnd := pads[axis+rank]
-		if padStart == 0 && padEnd == 0 {
-			continue
-		}
-
-		var parts []*Node
-
-		if padStart > 0 {
-			// Slice elements [1, 1+padStart) along axis, then reverse.
-			specs := make([]SliceAxisSpec, rank)
-			for i := range rank {
-				if i == axis {
-					specs[i] = AxisRange(1, 1+padStart)
-				} else {
-					specs[i] = AxisRange()
-				}
-			}
-			leftSlice := Slice(result, specs...)
-			parts = append(parts, Reverse(leftSlice, axis))
-		}
-
-		parts = append(parts, result)
-
-		if padEnd > 0 {
-			// Slice elements [dim-1-padEnd, dim-1) along axis, then reverse.
-			// Using negative indices: [-1-padEnd, -1).
-			specs := make([]SliceAxisSpec, rank)
-			for i := range rank {
-				if i == axis {
-					specs[i] = AxisRange(-1-padEnd, -1)
-				} else {
-					specs[i] = AxisRange()
-				}
-			}
-			rightSlice := Slice(result, specs...)
-			parts = append(parts, Reverse(rightSlice, axis))
-		}
-
-		result = Concatenate(parts, axis)
-	}
-	return result
-}
-
-// convertMaxPool converts an ONNX MaxPool node to a GoMLX node.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__MaxPool.html
-func convertMaxPool(_ *Model, _ map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
-	autoPad := GetStringAttrOr(node, "auto_pad", "NOTSET")
-	if autoPad != "NOTSET" {
-		exceptions.Panicf("MaxPool: support for attribute 'auto_pad' (%s) is not yet implemented", autoPad)
-	}
-	ceilMode := GetIntAttrOr(node, "ceil_mode", 0)
-	if ceilMode != 0 {
-		exceptions.Panicf("MaxPool: support for attribute 'ceil_mode' is not yet implemented")
-	}
-	dilations := GetIntsAttrOr(node, "dilations", nil)
-	if dilations != nil {
-		exceptions.Panicf("MaxPool: support for attribute 'dilations' is not yet implemented")
-	}
-	storageOrder := GetIntAttrOr(node, "storage_order", 0)
-	if storageOrder != 0 {
-		exceptions.Panicf("MaxPool: support for attribute 'storage_order' is not yet implemented")
-	}
-	kernelShape := GetIntsAttrOr(node, "kernel_shape", nil)
-	strides := GetIntsAttrOr(node, "strides", nil)
-	pads := GetIntsAttrOr(node, "pads", nil)
-
-	x := inputs[0]
-
-	var paddings [][2]int
-	numSpatialDims := x.Rank() - 2
-	if pads != nil {
-		if len(pads) != 2*numSpatialDims {
-			exceptions.Panicf("invalid number of padding values: %d spatial axes, got %d padding values -- "+
-				"expected 2 pads per axis", numSpatialDims, len(pads))
-		}
-		for i := range numSpatialDims {
-			paddings = append(paddings, [2]int{pads[i], pads[i+numSpatialDims]})
-		}
-	}
-
-	pool := MaxPool(x).ChannelsAxis(timage.ChannelsFirst)
-	if kernelShape != nil {
-		pool = pool.WindowPerAxis(kernelShape...)
-	}
-	if strides != nil {
-		pool = pool.StridePerAxis(strides...)
-	}
-	if paddings != nil {
-		pool = pool.PaddingPerDim(paddings)
-	}
-	out := pool.Done()
-	return out
-}
-
-// convertGlobalAveragePool converts an ONNX GlobalAveragePool node to a GoMLX node.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__GlobalAveragePool.html
-func convertGlobalAveragePool(_ *Model, _ map[string]*Node, _ *protos.NodeProto, inputs []*Node) *Node {
-	x := inputs[0]
-	spatialDims := x.Rank() - 2
-	window := make([]int, spatialDims)
-	for i := range window {
-		window[i] = x.Shape().Dim(i + 2)
-	}
-	pool := MeanPool(x).ChannelsAxis(timage.ChannelsFirst).WindowPerAxis(window...)
-	return pool.Done()
 }
 
 // convertBatchNormalization converts an ONNX BatchNormalization node to a GoMLX node.
@@ -2183,59 +1831,7 @@ func convertLayerNormalization(_ *Model, _ map[string]*Node, node *protos.NodePr
 		axes[i] = axis + i
 	}
 
-	// Reshape scale and bias to match input rank for broadcasting
-	// Scale/bias have shape matching the normalized dimensions
-	// Need to add leading 1s to match the input rank
-	if scale.Rank() < inputRank {
-		scaleShape := make([]int, inputRank)
-		// Set leading dimensions to 1
-		for i := 0; i < axis; i++ {
-			scaleShape[i] = 1
-		}
-		// Copy the scale dimensions for the normalized axes
-		scaleDims := scale.Shape().Dimensions
-		scaleRank := len(scaleDims)
-		for i := axis; i < inputRank; i++ {
-			scaleIdx := i - axis
-			if scaleIdx >= scaleRank {
-				exceptions.Panicf("LayerNormalization: scale tensor has insufficient dimensions (rank=%d) for input rank=%d and axis=%d",
-					scaleRank, inputRank, axis)
-			}
-			scaleShape[i] = scaleDims[scaleIdx]
-		}
-		scale = Reshape(scale, scaleShape...)
-		if bias != nil {
-			biasDims := bias.Shape().Dimensions
-			biasShape := make([]int, inputRank)
-			for i := 0; i < axis; i++ {
-				biasShape[i] = 1
-			}
-			for i := axis; i < inputRank; i++ {
-				biasShape[i] = biasDims[i-axis]
-			}
-			bias = Reshape(bias, biasShape...)
-		}
-	}
-
-	// Calculate mean and variance over the normalization axes
-	// Use ReduceAndKeep to preserve dimensions for broadcasting
-	mean := ReduceAndKeep(x, ReduceMean, axes...)
-	// Variance calculation: E[(X - mean)^2]
-	centered := Sub(x, mean)
-	variance := ReduceAndKeep(Square(centered), ReduceMean, axes...)
-
-	// Normalize: (X - mean) / Sqrt(variance + epsilon)
-	normalized := Div(centered, Sqrt(Add(variance, Scalar(x.Graph(), x.DType(), epsilon))))
-
-	// Apply scale (gamma)
-	result := Mul(normalized, scale)
-
-	// Apply bias (beta) if provided
-	if bias != nil {
-		result = Add(result, bias)
-	}
-
-	return result
+	return nn.LayerNorm(x, axes, float64(epsilon), scale, bias, nil)
 }
 
 // convertSimplifiedLayerNormalization converts the corresponding ONNX node to GoMLX nodes.
@@ -2275,7 +1871,7 @@ func convertSimplifiedLayerNormalization(_ *Model, _ map[string]*Node, node *pro
 	}
 
 	// Use GoMLX's RMSNorm without its learnable scale (we apply the ONNX-provided scale ourselves).
-	normalized := layers.RMSNorm(context.New(), x).
+	normalized := norm.RMSNorm(model.NewStore().RootScope(), x).
 		WithScale(false).
 		WithEpsilon(float64(epsilon)).
 		WithNormalizationAxes(axes...).
@@ -2304,6 +1900,31 @@ func convertSimplifiedLayerNormalization(_ *Model, _ map[string]*Node, node *pro
 
 	// Apply the ONNX-provided scale (gamma)
 	return Mul(normalized, scale)
+}
+
+// convertSkipSimplifiedLayerNormalization converts the corresponding ONNX node to GoMLX nodes.
+//
+// SkipSimplifiedLayerNormalization is SimplifiedLayerNormalization (RMSNorm) of input + skip (+ bias).
+// This is a Microsoft ONNX Runtime contrib op.
+//
+// See ONNX Runtime contrib ops documentation in:
+// https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md#com.microsoft.SkipSimplifiedLayerNormalization
+func convertSkipSimplifiedLayerNormalization(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
+	// Inputs: [input, skip, gamma, bias (optional)]
+	// Outputs: [output, mean, inv_std_var, input_skip_bias_sum]; mean and inv_std_var are not converted.
+	if len(inputs) < 3 {
+		exceptions.Panicf("SkipSimplifiedLayerNormalization: expected at least 3 inputs (input, skip, gamma), got %d", len(inputs))
+	}
+	operands := runtimeBroadcast([]*Node{inputs[0], inputs[1]})
+	sum := Add(operands[0], operands[1])
+	if len(inputs) > 3 && inputs[3] != nil {
+		operands = runtimeBroadcast([]*Node{sum, inputs[3]})
+		sum = Add(operands[0], operands[1])
+	}
+	if len(node.Output) >= 4 && node.Output[3] != "" {
+		convertedOutputs[node.Output[3]] = sum
+	}
+	return convertSimplifiedLayerNormalization(m, convertedOutputs, node, []*Node{sum, inputs[2]})
 }
 
 // convertRotaryEmbedding converts the corresponding ONNX node to GoMLX nodes.
@@ -2377,6 +1998,16 @@ func convertRotaryEmbedding(m *Model, convertedOutputs map[string]*Node, node *p
 	var cos, sin *Node
 
 	if positionIds != nil {
+		// A scalar or 1-element position_ids is a single offset: token s is at position_ids[0] + s.
+		// This follows ONNX Runtime, where rotary_embedding_helper.h selects this format
+		// (IsScalarOr1ElementVector) and rotary_embedding.cc computes the positions.
+		if positionIds.IsScalar() || positionIds.Shape().CheckDims(1) == nil {
+			offset := Reshape(positionIds)
+			numPositions := x.Shape().Dimensions[2]
+			positionIds = Iota(x.Graph(), shapes.Make(offset.DType(), numPositions), 0)
+			positionIds = Add(positionIds, offset)
+			positionIds = Reshape(positionIds, 1, numPositions)
+		}
 		// cos_cache/sin_cache shape: (max_pos+1, rotary_dim/2)
 		// Gather using position_ids to get (batch, seq_len, rotary_dim/2)
 		cos = onnxGather(cosCache, positionIds, 0)
@@ -2518,7 +2149,10 @@ func convertMultiHeadAttention(_ *Model, _ map[string]*Node, node *protos.NodePr
 	if scale <= 0 {
 		scaleValue = 1.0 / math.Sqrt(float64(headDim))
 	}
-	output, _ := attention.Core(nil, query, key, value, scaleValue, attentionMask, nil, attention.LayoutBHSD, false, false)
+	output, _ := attention.Core(query, key, value, attention.LayoutBHSD, attention.CoreOptions{
+		Scale:         scaleValue,
+		AttentionMask: attentionMask,
+	})
 
 	// Reshape back to 3D if input was 3D
 	if was3D {
@@ -2624,7 +2258,10 @@ func convertGroupQueryAttention(_ *Model, convertedOutputs map[string]*Node, nod
 	}
 	// Pass the boolean mask directly — Core auto-detects boolean masks and uses MaskedSoftmax.
 	// K/V retain their original numKVHeads; Core handles GQA head mapping natively.
-	output, _ := attention.Core(nil, query, presentKey, presentValue, scaleValue, mask, nil, attention.LayoutBHSD, false, false)
+	output, _ := attention.Core(query, presentKey, presentValue, attention.LayoutBHSD, attention.CoreOptions{
+		Scale:         scaleValue,
+		AttentionMask: mask,
+	})
 
 	// Reshape output: (batch, num_heads, qSeqLen, head_size) -> (batch, qSeqLen, num_heads * head_size)
 	output = TransposeAllDims(output, 0, 2, 1, 3)
@@ -2641,125 +2278,11 @@ func convertGroupQueryAttention(_ *Model, convertedOutputs map[string]*Node, nod
 	return output
 }
 
-// convertSplit converts the corresponding ONNX node to GoMLX nodes.
-//
-// Split splits a tensor into multiple outputs along a specified axis.
-// This is commonly used in attention mechanisms to split into Q, K, V.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__Split.html
-func convertSplit(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
-	x := inputs[0]
-
-	// Get axis attribute (default is 0)
-	axis := GetIntAttrOr(node, "axis", 0)
-
-	// Determine the number of splits from the output count
-	numOutputs := len(node.Output)
-	if numOutputs == 0 {
-		exceptions.Panicf("Split: expected at least 1 output, got 0")
-	}
-
-	// Check if split sizes are provided as second input (ONNX opset >= 13)
-	// or as attribute (older opset)
-	var splitSizes []int
-	if len(inputs) > 1 {
-		// Split sizes provided as input (need to materialize it)
-		splitSizesTensor, err := m.materializeConstantExpression(node.Input[1], convertedOutputs)
-		if err != nil {
-			exceptions.Panicf("Split: failed to materialize split sizes for node %s: %v", NodeToString(node), err)
-		}
-		// Convert tensor to int slice
-		splitSizes = tensorToInts(splitSizesTensor)
-	} else {
-		// Equal splits - divide dimension evenly
-		dim := x.Shape().Dim(axis)
-		if dim%numOutputs != 0 {
-			exceptions.Panicf("Split: dimension %d (size=%d) not evenly divisible by number of outputs (%d)",
-				axis, dim, numOutputs)
-		}
-		splitSize := dim / numOutputs
-		splitSizes = make([]int, numOutputs)
-		for i := range splitSizes {
-			splitSizes[i] = splitSize
-		}
-	}
-
-	// Perform the split using SliceAxis
-	splits := make([]*Node, numOutputs)
-	currentStart := 0
-	for i := range numOutputs {
-		end := currentStart + splitSizes[i]
-		splits[i] = SliceAxis(x, axis, AxisRange(currentStart, end))
-		currentStart = end
-	}
-
-	// Assign each output to convertedOutputs
-	for i, split := range splits {
-		convertedOutputs[node.Output[i]] = split
-	}
-
-	// Return first output (convention for multi-output ops)
-	return splits[0]
-}
-
 ////////////////////////////////////////////////////////////////////
 //
 // Quantization related ops.
 //
 ////////////////////////////////////////////////////////////////////
-
-// convertDequantizeLinear converts the corresponding ONNX node to a GoMLX node.
-//
-// Not yet supporting block dequantization.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__DequantizeLinear.html
-func (m *Model) convertDequantizeLinear(convertedOutputs map[string]*Node, nodeProto *protos.NodeProto, inputs []*Node) *Node {
-	// Attributes:
-	// - Axis (optional) on which to apply the multi-valued scale.
-	// - blockSize: optional, only active if != 0. Not yet implemented.
-	targetAxis := GetIntAttrOr(nodeProto, "axis", 1)
-	blockSize := GetIntAttrOr(nodeProto, "blockSize", 0)
-	if blockSize != 0 {
-		exceptions.Panicf("DequantizeLinear: support for attribute 'block_size' is not yet implemented")
-	}
-	outputDType := GetDTypeAttrOr(nodeProto, "output_dtype", dtypes.Float32)
-
-	x := inputs[0]
-	scale := inputs[1]
-	var xZeroPoint *Node
-	if len(inputs) > 2 {
-		xZeroPoint = inputs[2]
-	}
-	return onnxDequantizeLinear(x, scale, xZeroPoint, targetAxis, outputDType)
-}
-
-func onnxDequantizeLinear(x, scale, xZeroPoint *Node, targetAxis int, outputDType dtypes.DType) *Node {
-	if !scale.IsScalar() {
-		// Add extra axes of dim=1 in scale to match x's rank.
-		if scale.Rank() != 1 {
-			exceptions.Panicf("DequantizeLinear: scale must be a scalar or 1D, got %s instead", scale.Shape())
-		}
-		newScaleShape := x.Shape().Clone()
-		for axis := range newScaleShape.Dimensions {
-			if axis != targetAxis {
-				newScaleShape.Dimensions[axis] = 1
-			} else if newScaleShape.Dimensions[axis] != scale.Shape().Dimensions[0] {
-				exceptions.Panicf("DequantizeLinear: scale must have same dimension as the input axis %d (input shape=%s), got %s instead", targetAxis, x.Shape(), scale.Shape())
-			}
-		}
-		scale = Reshape(scale, newScaleShape.Dimensions...)
-	}
-	if xZeroPoint != nil {
-		x = Sub(ConvertDType(x, dtypes.Int32), ConvertDType(xZeroPoint, dtypes.Int32))
-	}
-	x = Mul(ConvertDType(x, scale.DType()), scale)
-	if x.DType() != outputDType {
-		x = ConvertDType(x, outputDType)
-	}
-	return x
-}
 
 // IsZeroInitializer checks if the named tensor in the model's initializers is an
 // all-zeros tensor. Returns false if the name is not found or not all zeros.
@@ -2816,123 +2339,6 @@ func (m *Model) IsZeroInitializer(name string) bool {
 	return slices.Contains(tp.Dims, 0)
 }
 
-// convertQuantizeLinear converts the corresponding ONNX node to a GoMLX node.
-//
-// Not yet supporting block quantization.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__QuantizeLinear.html
-func convertQuantizeLinear(nodeProto *protos.NodeProto, inputs []*Node) *Node {
-	// Attributes:
-	// - Axis (optional) on which to apply the multi-valued scale.
-	// - blockSize: optional, only active if != 0. Not yet implemented.
-	// - output_dtype: optional, specifies the output dtype.
-	// - saturate: optional, for float8 types only.
-	targetAxis := GetIntAttrOr(nodeProto, "axis", 1)
-	blockSize := GetIntAttrOr(nodeProto, "blockSize", 0)
-	if blockSize != 0 {
-		exceptions.Panicf("QuantizeLinear: support for attribute 'block_size' is not yet implemented")
-	}
-
-	x := inputs[0]
-	yScale := inputs[1]
-	var yZeroPoint *Node
-	if len(inputs) > 2 {
-		yZeroPoint = inputs[2]
-	}
-
-	// Determine output dtype
-	var outputDType dtypes.DType
-	if yZeroPoint != nil {
-		outputDType = yZeroPoint.DType()
-	} else {
-		// Default to int8 if no zero point provided
-		outputDType = GetDTypeAttrOr(nodeProto, "output_dtype", dtypes.Int8)
-	}
-
-	return onnxQuantizeLinear(x, yScale, yZeroPoint, targetAxis, outputDType)
-}
-
-// onnxQuantizeLinear implements the ONNX QuantizeLinear operation.
-// Formula: y = saturate((x / y_scale) + y_zero_point)
-func onnxQuantizeLinear(x, yScale, yZeroPoint *Node, targetAxis int, outputDType dtypes.DType) *Node {
-	g := x.Graph()
-	targetAxis = MustAdjustAxis(targetAxis, x)
-
-	// Reshape scale to match input rank if it's 1-D
-	if !yScale.IsScalar() {
-		if yScale.Rank() != 1 {
-			exceptions.Panicf("QuantizeLinear: y_scale must be a scalar or 1D, got %s instead", yScale.Shape())
-		}
-		newScaleShape := x.Shape().Clone()
-		for axis := range newScaleShape.Dimensions {
-			if axis != targetAxis {
-				newScaleShape.Dimensions[axis] = 1
-			} else if newScaleShape.Dimensions[axis] != yScale.Shape().Dimensions[0] {
-				exceptions.Panicf("QuantizeLinear: y_scale must have same dimension as the input axis %d (input shape=%s), got %s instead", targetAxis, x.Shape(), yScale.Shape())
-			}
-		}
-		yScale = Reshape(yScale, newScaleShape.Dimensions...)
-	}
-
-	// Similarly reshape zero point if provided
-	if yZeroPoint != nil && !yZeroPoint.IsScalar() {
-		if yZeroPoint.Rank() != 1 {
-			exceptions.Panicf("QuantizeLinear: y_zero_point must be a scalar or 1D, got %s instead", yZeroPoint.Shape())
-		}
-		newZeroPointShape := x.Shape().Clone()
-		for axis := range newZeroPointShape.Dimensions {
-			if axis != targetAxis {
-				newZeroPointShape.Dimensions[axis] = 1
-			} else if newZeroPointShape.Dimensions[axis] != yZeroPoint.Shape().Dimensions[0] {
-				exceptions.Panicf("QuantizeLinear: y_zero_point must have same dimension as the input axis %d (input shape=%s), got %s instead", targetAxis, x.Shape(), yZeroPoint.Shape())
-			}
-		}
-		yZeroPoint = Reshape(yZeroPoint, newZeroPointShape.Dimensions...)
-	}
-
-	// Convert input to scale's dtype for division
-	x = ConvertDType(x, yScale.DType())
-
-	// Quantize: y = Round(Div(x, yScale))
-	y := Round(Div(x, yScale))
-
-	// Add zero point if provided
-	if yZeroPoint != nil {
-		y = Add(y, ConvertDType(yZeroPoint, y.DType()))
-	}
-
-	// Saturate to output dtype range
-	var minVal, maxVal *Node
-	switch outputDType {
-	case dtypes.Int8:
-		minVal = Scalar(g, y.DType(), -128)
-		maxVal = Scalar(g, y.DType(), 127)
-	case dtypes.Uint8:
-		minVal = Scalar(g, y.DType(), 0)
-		maxVal = Scalar(g, y.DType(), 255)
-	case dtypes.Int16:
-		minVal = Scalar(g, y.DType(), -32768)
-		maxVal = Scalar(g, y.DType(), 32767)
-	case dtypes.Uint16:
-		minVal = Scalar(g, y.DType(), 0)
-		maxVal = Scalar(g, y.DType(), 65535)
-	case dtypes.Int32:
-		minVal = Scalar(g, y.DType(), -2147483648)
-		maxVal = Scalar(g, y.DType(), 2147483647)
-	default:
-		// For other types (float8, etc.), no saturation needed
-	}
-
-	if minVal != nil && maxVal != nil {
-		y = Clip(y, minVal, maxVal)
-	}
-
-	// Convert to output dtype
-	y = ConvertDType(y, outputDType)
-	return y
-}
-
 // convertMatMulInteger converts the corresponding ONNX node to a GoMLX node.
 //
 // MatMulInteger performs integer matrix multiplication on quantized values.
@@ -2974,7 +2380,9 @@ func onnxMatMulInteger(a, b, aZeroPoint, bZeroPoint *Node) *Node {
 		aZeroPointWorking := ConvertDType(aZeroPoint, dtypes.Int32)
 		// Handle scalar vs per-axis zero points
 		// ONNX spec: a_zero_point aligns with the second-to-last dimension (M) of A
-		if !aZeroPointWorking.IsScalar() {
+		if aZeroPointWorking.Shape().Size() == 1 {
+			aZeroPointWorking = Reshape(aZeroPointWorking)
+		} else if !aZeroPointWorking.IsScalar() {
 			if aZeroPointWorking.Rank() == 1 {
 				// Reshape to broadcast correctly: for matrix [M, K], reshape [M] to [M, 1]
 				// For higher rank tensors [..., M, K], reshape to [..., M, 1]
@@ -2998,7 +2406,9 @@ func onnxMatMulInteger(a, b, aZeroPoint, bZeroPoint *Node) *Node {
 		bZeroPointWorking := ConvertDType(bZeroPoint, dtypes.Int32)
 		// Handle scalar vs per-axis zero points
 		// ONNX spec: b_zero_point aligns with the last dimension (N) of B
-		if !bZeroPointWorking.IsScalar() {
+		if bZeroPointWorking.Shape().Size() == 1 {
+			bZeroPointWorking = Reshape(bZeroPointWorking)
+		} else if !bZeroPointWorking.IsScalar() {
 			if bZeroPointWorking.Rank() == 1 {
 				// Reshape to broadcast correctly: for matrix [K, N], reshape [N] to [1, N]
 				// For higher rank tensors [..., K, N], reshape to [..., 1, N]
@@ -3094,24 +2504,30 @@ func convertQLinearMatMul(_ *protos.NodeProto, inputs []*Node) *Node {
 func onnxQLinearMatMul(a, aScale, aZeroPoint, b, bScale, bZeroPoint, yScale, yZeroPoint *Node) *Node {
 	g := a.Graph()
 
-	// Convert quantized inputs to int32 for arithmetic
-	aInt32 := ConvertDType(a, dtypes.Int32)
-	bInt32 := ConvertDType(b, dtypes.Int32)
+	// Reuse MatMulInteger's int32 accumulation and zero-point broadcasting.
+	matmulResult := onnxMatMulInteger(a, b, aZeroPoint, bZeroPoint)
 
-	// Subtract zero points if provided
-	if aZeroPoint != nil {
-		aZeroPointInt32 := ConvertDType(aZeroPoint, dtypes.Int32)
-		aInt32 = Sub(aInt32, aZeroPointInt32)
+	// ONNX scales are scalar or per row/column. A one-element tensor is scalar.
+	if aScale.Shape().Size() == 1 {
+		aScale = Reshape(aScale)
+	} else if aScale.Rank() == 1 {
+		aScale = ExpandAxes(aScale, -1)
 	}
-
-	if bZeroPoint != nil {
-		bZeroPointInt32 := ConvertDType(bZeroPoint, dtypes.Int32)
-		bInt32 = Sub(bInt32, bZeroPointInt32)
+	if bScale.Shape().Size() == 1 {
+		bScale = Reshape(bScale)
 	}
-
-	// Perform integer matrix multiplication in int32
-	// Result is int32: (A - a_zp) @ (B - b_zp)
-	matmulResult := MatMul(aInt32, bInt32)
+	if !aScale.IsScalar() {
+		aScale = ExpandLeftToRank(aScale, matmulResult.Rank())
+	}
+	if !bScale.IsScalar() {
+		bScale = ExpandLeftToRank(bScale, matmulResult.Rank())
+	}
+	if yScale.Shape().Size() == 1 {
+		yScale = Reshape(yScale)
+	}
+	if yZeroPoint != nil && yZeroPoint.Shape().Size() == 1 {
+		yZeroPoint = Reshape(yZeroPoint)
+	}
 
 	// Convert to float for scaling: result * (a_scale * b_scale / y_scale)
 	scaleDType := aScale.DType()
@@ -3120,8 +2536,8 @@ func onnxQLinearMatMul(a, aScale, aZeroPoint, b, bScale, bZeroPoint, yScale, yZe
 	// Compute combined scale: (a_scale * b_scale) / y_scale
 	combinedScale := Div(Mul(aScale, bScale), yScale)
 
-	// Apply scale
-	scaledResult := Mul(matmulFloat, combinedScale)
+	// Round before adding the output zero point, as required by ONNX.
+	scaledResult := Round(Mul(matmulFloat, combinedScale))
 
 	// Add output zero point and convert back to quantized type
 	var outputDType dtypes.DType
@@ -3132,9 +2548,6 @@ func onnxQLinearMatMul(a, aScale, aZeroPoint, b, bScale, bZeroPoint, yScale, yZe
 	} else {
 		outputDType = a.DType()
 	}
-
-	// Round and clip to valid quantized range
-	scaledResult = Round(scaledResult)
 
 	// Determine clipping range based on output dtype
 	var minVal, maxVal *Node
@@ -3171,7 +2584,7 @@ func onnxQLinearMatMul(a, aScale, aZeroPoint, b, bScale, bZeroPoint, yScale, yZe
 //
 // See ONNX documentation in:
 // https://onnx.ai/onnx/operators/onnx__If.html
-func convertIf(ctx *context.Context, m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
+func convertIf(scope *model.Scope, m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
 	if len(inputs) != 1 {
 		exceptions.Panicf("If: expected exactly 1 input (condition), got %d", len(inputs))
 	}
@@ -3218,7 +2631,7 @@ func convertIf(ctx *context.Context, m *Model, convertedOutputs map[string]*Node
 		} else {
 			branchGraph = elseGraph
 		}
-		results := m.convertSubGraph(ctx, g, branchGraph, convertedOutputs)
+		results := m.convertSubGraph(scope, g, branchGraph, convertedOutputs)
 		for i, result := range results {
 			if i < len(node.Output) && node.Output[i] != "" {
 				convertedOutputs[node.Output[i]] = result
@@ -3238,10 +2651,10 @@ func convertIf(ctx *context.Context, m *Model, convertedOutputs map[string]*Node
 	// branches are built. Each gets a snapshot of convertedOutputs to prevent the true
 	// branch's convertSubGraph from polluting the false branch's name resolution.
 	trueBranch := NewClosure(g, func(branchG *Graph) []*Node {
-		return m.convertSubGraph(ctx, branchG, thenGraph, maps.Clone(convertedOutputs))
+		return m.convertSubGraph(scope, branchG, thenGraph, maps.Clone(convertedOutputs))
 	})
 	falseBranch := NewClosure(g, func(branchG *Graph) []*Node {
-		return m.convertSubGraph(ctx, branchG, elseGraph, maps.Clone(convertedOutputs))
+		return m.convertSubGraph(scope, branchG, elseGraph, maps.Clone(convertedOutputs))
 	})
 
 	results := If(cond, trueBranch, falseBranch)
@@ -3354,186 +2767,43 @@ func convertTopK(m *Model, convertedOutputs map[string]*Node, node *protos.NodeP
 //
 // ArgMax computes the indices of the maximum elements along an axis.
 // See ONNX documentation: https://onnx.ai/onnx/operators/onnx__ArgMax.html
-//
-// Inputs:
-//   - data: Input tensor
-//
-// Outputs:
-//   - reduced: Indices of maximum elements (int64)
-//
-// Attributes:
-//   - axis: Dimension to reduce (default 0)
-//   - keepdims: If 1 (default), keep the reduced dimension; if 0, remove it
-//   - select_last_index: If 1, return last occurrence; if 0 (default), first occurrence
 func convertArgMax(node *protos.NodeProto, inputs []*Node) *Node {
-	x := inputs[0]
-
-	// Get attributes
-	axis := GetIntAttrOr(node, "axis", 0)
-	keepDims := GetIntAttrOr(node, "keepdims", 1) == 1
-	// Note: select_last_index is not supported; we always return first occurrence
-	// This matches the default ONNX behavior
-
-	// Use TopK with k=1 to get the index of the maximum element
-	_, indices := TopK(x, 1, axis)
-
-	// ONNX ArgMax returns int64
-	if indices.DType() != dtypes.Int64 {
-		indices = ConvertDType(indices, dtypes.Int64)
-	}
-
-	// Handle keepdims
-	if !keepDims {
-		// Remove the axis dimension (which is size 1)
-		axis = MustAdjustAxis(axis, x)
-		indices = Squeeze(indices, axis)
-	}
-
-	return indices
+	return convertArgMinMax(node, inputs[0], false)
 }
 
 // convertArgMin converts an ONNX ArgMin node to GoMLX.
 //
 // ArgMin computes the indices of the minimum elements along an axis.
 // See ONNX documentation: https://onnx.ai/onnx/operators/onnx__ArgMin.html
-//
-// Same as ArgMax but for minimum values.
 func convertArgMin(node *protos.NodeProto, inputs []*Node) *Node {
-	x := inputs[0]
+	return convertArgMinMax(node, inputs[0], true)
+}
 
-	// Get attributes
-	axis := GetIntAttrOr(node, "axis", 0)
+func convertArgMinMax(node *protos.NodeProto, x *Node, isMin bool) *Node {
+	axis := MustAdjustAxis(GetIntAttrOr(node, "axis", 0), x)
 	keepDims := GetIntAttrOr(node, "keepdims", 1) == 1
-	// Note: select_last_index is not supported; we always return first occurrence
+	selectLast := GetIntAttrOr(node, "select_last_index", 0) != 0
 
-	// Use BottomK with k=1 to get the index of the minimum element
-	_, indices := BottomK(x, 1, axis)
+	operand := x
+	if selectLast {
+		operand = Reverse(operand, axis)
+	}
 
-	// ONNX ArgMin returns int64
+	var indices *Node
+	if isMin {
+		_, indices = BottomK(operand, 1, axis)
+	} else {
+		_, indices = TopK(operand, 1, axis)
+	}
 	if indices.DType() != dtypes.Int64 {
 		indices = ConvertDType(indices, dtypes.Int64)
 	}
-
-	// Handle keepdims
+	if selectLast {
+		lastIdx := AddScalar(ConvertDType(DimensionSize(x, axis), dtypes.Int64), -1)
+		indices = Sub(lastIdx, indices)
+	}
 	if !keepDims {
-		// Remove the axis dimension (which is size 1)
-		axis = MustAdjustAxis(axis, x)
 		indices = Squeeze(indices, axis)
 	}
-
 	return indices
-}
-
-// convertResize converts an ONNX Resize node to GoMLX.
-//
-// See ONNX documentation in:
-// https://onnx.ai/onnx/operators/onnx__Resize.html
-//
-// Inputs: X, roi (unused), scales (optional), sizes (optional).
-// Either scales or sizes must be provided. If both are present, sizes takes priority.
-func convertResize(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputs []*Node) *Node {
-	x := inputs[0]
-	inputDims := x.Shape().Dimensions
-
-	mode := GetStringAttrOr(node, "mode", "nearest")
-	coordTransformMode := GetStringAttrOr(node, "coordinate_transformation_mode", "half_pixel")
-
-	// Resolve target output sizes from either the "sizes" or "scales" input.
-	outputSizes := resizeOutputSizes(m, convertedOutputs, node, inputDims)
-
-	// Use NoInterpolation for dimensions that don't change.
-	for i := range outputSizes {
-		if outputSizes[i] == inputDims[i] {
-			outputSizes[i] = NoInterpolation
-		}
-	}
-
-	// Check if any dimension actually needs resizing.
-	needsWork := false
-	for _, s := range outputSizes {
-		if s != NoInterpolation {
-			needsWork = true
-			break
-		}
-	}
-	if !needsWork {
-		return x
-	}
-
-	config := Interpolate(x, outputSizes...)
-
-	switch mode {
-	case "nearest":
-		config.Nearest()
-	case "linear":
-		config.Bilinear()
-	case "cubic":
-		// GoMLX doesn't support cubic; bilinear is the closest available.
-		config.Bilinear()
-	default:
-		exceptions.Panicf("Resize: unsupported mode %q in %s", mode, NodeToString(node))
-	}
-
-	switch coordTransformMode {
-	case "half_pixel", "half_pixel_symmetric", "pytorch_half_pixel":
-		// Default is already halfPixelCenters=true, alignCorner=false.
-	case "align_corners":
-		config.HalfPixelCenters(false).AlignCorner(true)
-	case "asymmetric":
-		config.HalfPixelCenters(false)
-	case "tf_crop_and_resize":
-		exceptions.Panicf("Resize: coordinate_transformation_mode %q is not supported in %s",
-			coordTransformMode, NodeToString(node))
-	default:
-		config.HalfPixelCenters(false)
-	}
-
-	return config.Done()
-}
-
-// resizeOutputSizes resolves the target dimensions for a Resize op from either
-// the "sizes" input (index 3) or the "scales" input (index 2).
-func resizeOutputSizes(m *Model, convertedOutputs map[string]*Node, node *protos.NodeProto, inputDims []int) []int {
-	rank := len(inputDims)
-
-	// Try sizes first (takes priority over scales per ONNX spec).
-	if len(node.Input) > 3 && node.Input[3] != "" {
-		sizesT, err := m.materializeConstantExpression(node.Input[3], convertedOutputs)
-		if err != nil {
-			panic(errors.WithMessagef(err, "while converting 'sizes' for node %s", NodeToString(node)))
-		}
-		if sizesT.Size() > 0 {
-			sizes := tensorToInts(sizesT)
-			if len(sizes) != rank {
-				exceptions.Panicf("Resize: sizes length (%d) != input rank (%d) in %s",
-					len(sizes), rank, NodeToString(node))
-			}
-			return sizes
-		}
-	}
-
-	// Fall back to scales.
-	if len(node.Input) > 2 && node.Input[2] != "" {
-		scalesT, err := m.materializeConstantExpression(node.Input[2], convertedOutputs)
-		if err != nil {
-			panic(errors.WithMessagef(err, "while converting 'scales' for node %s", NodeToString(node)))
-		}
-		if scalesT.Size() > 0 {
-			scales := tensorToFloat64s(scalesT)
-			if len(scales) != rank {
-				exceptions.Panicf("Resize: scales length (%d) != input rank (%d) in %s",
-					len(scales), rank, NodeToString(node))
-			}
-			out := make([]int, rank)
-			for i, s := range scales {
-				out[i] = max(int(float64(inputDims[i])*s), 1)
-			}
-			return out
-		}
-	}
-
-	// Neither provided — return input dimensions unchanged.
-	out := make([]int, rank)
-	copy(out, inputDims)
-	return out
 }

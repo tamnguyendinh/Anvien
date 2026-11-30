@@ -5,14 +5,14 @@ import (
 	"maps"
 	"runtime"
 
+	"github.com/gomlx/compute-onnx/support/protos"
+	"github.com/gomlx/compute/shapes"
 	"github.com/gomlx/exceptions"
-	. "github.com/gomlx/gomlx/pkg/core/graph"
-	"github.com/gomlx/gomlx/pkg/core/shapes"
-	"github.com/gomlx/gomlx/pkg/core/tensors"
-	"github.com/gomlx/gomlx/pkg/ml/context"
-	"github.com/gomlx/gomlx/pkg/ml/layers/activations"
-	"github.com/gomlx/gomlx/pkg/support/sets"
-	"github.com/gomlx/onnx-gomlx/internal/protos"
+	. "github.com/gomlx/gomlx/core/graph"
+	"github.com/gomlx/gomlx/core/tensors"
+	"github.com/gomlx/gomlx/ml/layers/activation"
+	"github.com/gomlx/gomlx/ml/model"
+	"github.com/gomlx/gomlx/support/sets"
 	"github.com/gomlx/onnx-gomlx/onnx"
 )
 
@@ -28,10 +28,10 @@ func sliceMap[In, Out any](in []In, fn func(e In) Out) (out []Out) {
 // CallGraph calls the ONNX graph, and hence are building it with GoMLX ops.
 // This can be used for inference or training.
 //
-// If the model has any variables, call Model.VariablesToContext first (only once) to upload all
-// variable values from the ONNX model to the context -- or load them from a checkpoint if you saved one.
+// If the model has any variables, call Model.VariablesToScope first (only once) to upload all
+// variable values from the ONNX model to the given scope -- or load them from a checkpoint if you saved one.
 //
-// If the model has no variables, the context in ctx can be set to nil.
+// If the model has no variables, the scope can be set to nil.
 //
 // The inputs (a map of the input name to its graph.Node) can be given as normal input parameters to the graph or as
 // static constants -- see WithInputsAsConstants.
@@ -43,12 +43,12 @@ func sliceMap[In, Out any](in []In, fn func(e In) Out) (out []Out) {
 //
 // The graph being built is given in g.
 //
-// You can pass a nil context (ctx) if the model has no variables.
+// You can pass a nil scope if the model has no variables.
 //
 // As in GoMLX graph building (symbolic) functions, it panics (throws exceptions) in case of errors.
-func (m *Model) CallGraph(ctx *context.Context, g *Graph, inputs map[string]*Node, outputNames ...string) (outputs []*Node) {
-	if ctx != nil {
-		ctx = ctx.In(onnx.ModelScope).Checked(false)
+func (m *Model) CallGraph(scope *model.Scope, g *Graph, inputs map[string]*Node, outputNames ...string) (outputs []*Node) {
+	if scope != nil {
+		scope = scope.At(onnx.ModelScope)
 	}
 
 	// Sanity check of things we don't support yet.
@@ -127,7 +127,7 @@ func (m *Model) CallGraph(ctx *context.Context, g *Graph, inputs map[string]*Nod
 	if len(validShapes) < len(m.InputsNames) {
 		tmpModel := &Model{
 			InputsNames:  make([]string, len(validIndices)),
-			InputsShapes: make([]DynamicShape, len(validIndices)),
+			InputsShapes: make([]shapes.Shape, len(validIndices)),
 		}
 		for i, idx := range validIndices {
 			tmpModel.InputsNames[i] = m.InputsNames[idx]
@@ -145,14 +145,14 @@ func (m *Model) CallGraph(ctx *context.Context, g *Graph, inputs map[string]*Nod
 	}
 
 	// Convert variables: create the GoMLX nodes corresponding to the ONNX model variables.
-	if len(m.Proto.Graph.Initializer) > 0 && ctx == nil {
-		exceptions.Panicf("onnxgomlx.CallGraph(): model has variables, but a nil context was give")
+	if len(m.Proto.Graph.Initializer) > 0 && scope == nil {
+		exceptions.Panicf("onnxgomlx.CallGraph(): model has variables, but a nil scope was given")
 		return
 	}
 
 	// Convert all nodes recursively, which will implicitly yield a topological order.
 	for _, target := range outputNames {
-		m.recursiveCallGraph(ctx, g, target, convertedOutputs)
+		m.recursiveCallGraph(scope, g, target, convertedOutputs)
 	}
 
 	// Pick the outputs.
@@ -173,10 +173,14 @@ func (m *Model) CallGraph(ctx *context.Context, g *Graph, inputs map[string]*Nod
 }
 
 // recursiveCallGraph recursively creates a GoMLX graph for the target output name.
-// The convertedOutputs are used both as input and as output to store the converted nodes.
 //
-// The ctx may be nil if no variables are used.
-func (m *Model) recursiveCallGraph(ctx *context.Context, g *Graph, nodeOutputName string, convertedOutputs map[string]*Node) {
+// convertedOutputs is used both as input and output: it maps ONNX value names
+// (graph inputs, variables, and node outputs) to their converted GoMLX *[Node].
+// It is seeded with the graph inputs and populated as nodes are converted.
+//
+// The scope may be nil if no variables are used.
+func (m *Model) recursiveCallGraph(scope *model.Scope, g *Graph, nodeOutputName string,
+	convertedOutputs map[string]*Node) {
 	if _, found := convertedOutputs[nodeOutputName]; found {
 		// Already converted.
 		return
@@ -184,40 +188,25 @@ func (m *Model) recursiveCallGraph(ctx *context.Context, g *Graph, nodeOutputNam
 
 	// Check if this output belongs to a fusion group.
 	if fg := m.isFusionGroupOutput(nodeOutputName); fg != nil {
-		m.ensureFusionGroupConverted(ctx, g, fg, convertedOutputs)
+		m.ensureFusionGroupConverted(scope, g, fg, convertedOutputs)
 		return
 	}
 
 	// Is it the output of a variable?
 	if _, found := m.VariableNameToValue[nodeOutputName]; found {
-		if ctx == nil {
-			exceptions.Panicf("onnxgomlx.CallGraph(): model has variables, but a nil context was given")
+		if scope == nil {
+			exceptions.Panicf("onnxgomlx.CallGraph(): model has variables, but a nil scope was given")
 			return
 		}
 		varName := SafeVarName(nodeOutputName)
-		v := ctx.GetVariable(varName)
+		v := scope.GetVariable(varName)
 		if v == nil {
-			exceptions.Panicf("variable %q (named %q in ONNX) has not been uploaded yet to context -- did you forget to call onnxgomlx.Model.VariablesToContext?",
+			exceptions.Panicf("variable %q (named %q in ONNX) has not been uploaded yet to scope -- did you forget to call onnxgomlx.Model.VariablesToScope?",
 				varName, nodeOutputName)
 			return
 		}
 
-		// Check if the backend prefers constants for variables (e.g., CoreML).
-		// This enables optimizations like blob storage for weights and avoids
-		// passing hundreds of weight tensors as inputs per inference.
-		backend := g.Backend()
-		if backend != nil && backend.Capabilities().PreferConstantsForVariables {
-			// Get the variable value and create a constant node
-			value, err := v.Value()
-			if err != nil {
-				exceptions.Panicf("failed to get value for variable %q: %v", varName, err)
-				return
-			}
-			convertedOutputs[nodeOutputName] = Const(g, value)
-		} else {
-			// Default behavior: create a parameter that will be filled at execution time
-			convertedOutputs[nodeOutputName] = v.ValueGraph(g)
-		}
+		convertedOutputs[nodeOutputName] = v.NodeValue(g)
 		return
 	}
 
@@ -232,22 +221,22 @@ func (m *Model) recursiveCallGraph(ctx *context.Context, g *Graph, nodeOutputNam
 			// Probably an optional parameter, not used. LSTM nodes have this.
 			continue
 		}
-		m.recursiveCallGraph(ctx, g, inputName, convertedOutputs)
+		m.recursiveCallGraph(scope, g, inputName, convertedOutputs)
 	}
 
 	// Convert the node itself.
-	m.convertNode(ctx, g, onnxNode, convertedOutputs)
+	m.convertNode(scope, g, onnxNode, convertedOutputs)
 }
 
 // convertSubGraph converts an ONNX sub-graph (used in control flow ops like If) to GoMLX nodes.
 // It takes the parent graph g and the sub-graph proto, along with the current convertedOutputs mapping.
 // Returns a slice of output nodes from the sub-graph in the order they appear in the sub-graph's output list.
-func (m *Model) convertSubGraph(ctx *context.Context, g *Graph, subGraphProto *protos.GraphProto, parentConvertedOutputs map[string]*Node) []*Node {
-	// Create a new local context for the sub-graph
+func (m *Model) convertSubGraph(scope *model.Scope, g *Graph, subGraphProto *protos.GraphProto, parentConvertedOutputs map[string]*Node) []*Node {
+	// Create a new local scope for the sub-graph
 	// Note: Sub-graphs in ONNX can reference outputs from the parent graph
 	localConvertedOutputs := make(map[string]*Node)
 
-	// Copy parent outputs into local context so sub-graph can reference them
+	// Copy parent outputs into local scope so sub-graph can reference them
 	maps.Copy(localConvertedOutputs, parentConvertedOutputs)
 
 	// Convert sub-graph initializers (constants) to GoMLX nodes
@@ -365,7 +354,7 @@ func (m *Model) convertSubGraph(ctx *context.Context, g *Graph, subGraphProto *p
 					convertSubGraphOutput(inputName)
 				}
 				// Now convert this main model node and add to local outputs
-				m.convertNode(ctx, g, mainNode, localConvertedOutputs)
+				m.convertNode(scope, g, mainNode, localConvertedOutputs)
 
 				// Also add to parent outputs so other branches/sub-graphs can reuse it
 				parentConvertedOutputs[outputName] = localConvertedOutputs[outputName]
@@ -400,7 +389,7 @@ func (m *Model) convertSubGraph(ctx *context.Context, g *Graph, subGraphProto *p
 		}
 
 		// Now convert this node
-		m.convertNode(ctx, g, node, localConvertedOutputs)
+		m.convertNode(scope, g, node, localConvertedOutputs)
 	}
 
 	// Convert all output nodes recursively (which will convert their dependencies)
@@ -429,8 +418,9 @@ func opRequiresContext(opType string) bool {
 
 // convertNode converts a single ONNX node to a GoMLX node.
 //
-// Previously converted nodes are given in convertedNodes.
-// The converted output(s) are updated into `convertedNodes`.
+// convertedOutputs is used both as input and output: it maps ONNX value names
+// (graph inputs, variables, and node outputs) to their converted GoMLX *[Node].
+// It is seeded with the graph inputs and populated as nodes are converted.
 //
 // It panics (throw exceptions) in case of errors.
 //
@@ -441,7 +431,7 @@ func opRequiresContext(opType string) bool {
 // See the definitions in:
 // . https://openxla.org/xla/broadcasting
 // . https://github.com/onnx/onnx/blob/main/docs/Broadcasting.md
-func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodeProto, convertedOutputs map[string]*Node) {
+func (m *Model) convertNode(scope *model.Scope, g *Graph, node *protos.NodeProto, convertedOutputs map[string]*Node) {
 	if node.Overload != "" {
 		exceptions.Panicf("overload %q to in-model function in ONNX model not implemented in node %q", node.Overload, node.Name)
 	}
@@ -498,11 +488,27 @@ func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodePro
 	case "Erf":
 		result = Erf(m.onnxImplicitFloatPromotion(inputs[0]))
 	case "Relu":
-		result = activations.Relu(inputs[0])
+		result = activation.Relu(inputs[0])
 	case "Gelu":
-		result = activations.Gelu(inputs[0])
+		if m.forceApproximateGelu || GetStringAttrOr(node, "approximate", "none") == "tanh" {
+			result = activation.GeluApproximate(inputs[0])
+		} else {
+			result = activation.Gelu(inputs[0])
+		}
 	case "FastGelu":
-		result = activations.GeluApproximate(inputs[0])
+		result = activation.GeluApproximate(inputs[0])
+	case "LeakyRelu":
+		result = m.convertLeakyRelu(node, inputs)
+	case "Elu":
+		result = m.convertElu(node, inputs)
+	case "Selu":
+		result = m.convertSelu(node, inputs)
+	case "HardSigmoid":
+		result = m.convertHardSigmoid(node, inputs)
+	case "HardSwish":
+		result = activation.HardSwish(m.onnxImplicitFloatPromotion(inputs[0]))
+	case "Swish", "Silu":
+		result = activation.Swish(m.onnxImplicitFloatPromotion(inputs[0]))
 	case "Abs":
 		result = Abs(inputs[0])
 	case "Neg":
@@ -528,17 +534,23 @@ func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodePro
 	case "BitwiseNot":
 		result = BitwiseNot(inputs[0])
 	case "Tanh":
-		result = Tanh(m.onnxImplicitFloatPromotion(inputs[0]))
+		result = activation.Apply(activation.TypeTanh, m.onnxImplicitFloatPromotion(inputs[0]))
 	case "Sin":
 		result = Sin(m.onnxImplicitFloatPromotion(inputs[0]))
 	case "Cos":
 		result = Cos(m.onnxImplicitFloatPromotion(inputs[0]))
 	case "Sigmoid":
-		result = Sigmoid(m.onnxImplicitFloatPromotion(inputs[0]))
-	case "HardSwish":
-		result = activations.HardSwish(inputs[0])
+		result = activation.Apply(activation.TypeSigmoid, m.onnxImplicitFloatPromotion(inputs[0]))
 	case "IsNaN":
 		result = IsNaN(inputs[0])
+	case "IsInf":
+		result = convertIsInf(node, inputs)
+	case "Asinh":
+		result = Asinh(m.onnxImplicitFloatPromotion(inputs[0]))
+	case "Sinh":
+		result = Sinh(m.onnxImplicitFloatPromotion(inputs[0]))
+	case "Softplus":
+		result = onnxSoftplus(m.onnxImplicitFloatPromotion(inputs[0]))
 	case "Reciprocal":
 		result = Inverse(m.onnxImplicitFloatPromotion(inputs[0]))
 
@@ -546,7 +558,7 @@ func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodePro
 	case "MatMul":
 		result = m.convertMatMul(inputs[0], inputs[1])
 	case "Einsum":
-		result = convertEinsum(node, inputs)
+		result = m.convertEinsum(node, inputs)
 
 	// Ops with special behavior:
 	case "Clip":
@@ -562,11 +574,15 @@ func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodePro
 	case "Constant":
 		result = convertConstant(m, node, g)
 	case "Gather":
-		result = convertGather(node, inputs)
+		result = convertGather(m, convertedOutputs, node, inputs)
+	case "GatherBlockQuantized":
+		result = convertGatherBlockQuantized(node, inputs)
 	case "GatherElements":
 		result = convertGatherElements(node, inputs)
 	case "GatherND":
 		result = convertGatherND(node, inputs)
+	case "ScatterElements":
+		result = convertScatterElements(node, inputs)
 	case "Shape":
 		result = convertShape(node, inputs)
 	case "Size":
@@ -574,7 +590,9 @@ func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodePro
 	case "Concat":
 		result = m.convertConcat(node, inputs)
 	case "Softmax":
-		result = convertSoftmax(node, inputs)
+		result = convertSoftmax(m, node, inputs)
+	case "LogSoftmax":
+		result = convertLogSoftmax(m, node, inputs)
 	case "Cast":
 		result = convertCast(node, inputs)
 	case "Transpose":
@@ -591,6 +609,12 @@ func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodePro
 		result = convertMatMulInteger(node, inputs)
 	case "QLinearMatMul":
 		result = convertQLinearMatMul(node, inputs)
+	case "MatMulNBits":
+		result = m.convertMatMulNBits(node, inputs)
+	case "ConvInteger":
+		result = convertConvInteger(node, inputs)
+	case "RandomNormalLike":
+		result = convertRandomNormalLike(scope, node, inputs)
 
 	// Ops that require constant sub-expression materialization:
 	// they take dynamic (graph) values in ONNX but only take static values in XLA
@@ -614,6 +638,10 @@ func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodePro
 		result = convertReduceProd(m, convertedOutputs, node, inputs)
 	case "ReduceL2":
 		result = convertReduceL2(m, convertedOutputs, node, inputs)
+	case "ReduceLogSumExp":
+		result = convertReduceLogSumExp(m, convertedOutputs, node, inputs)
+	case "OneHot":
+		result = convertOneHot(m, convertedOutputs, node, inputs)
 	case "NonZero":
 		result = convertNonZero(m, convertedOutputs, node, inputs)
 	case "ConstantOfShape":
@@ -626,12 +654,16 @@ func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodePro
 		result = convertRange(m, convertedOutputs, node, inputs)
 	case "CumSum":
 		result = convertCumSum(m, convertedOutputs, node, inputs)
+	case "Unique":
+		result = convertUnique(m, convertedOutputs, node, inputs)
 
 	// Full ML layers ops:
 	case "LSTM":
 		result = convertLSTM(m, convertedOutputs, node, inputs)
 	case "Conv":
 		result = convertConv(m, convertedOutputs, node, inputs)
+	case "ConvTranspose":
+		result = convertConvTranspose(node, inputs)
 	case "AveragePool":
 		result = convertAveragePool(m, convertedOutputs, node, inputs)
 	case "MaxPool":
@@ -640,12 +672,18 @@ func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodePro
 		result = convertGlobalAveragePool(m, convertedOutputs, node, inputs)
 	case "Resize":
 		result = convertResize(m, convertedOutputs, node, inputs)
+	case "GridSample":
+		result = convertGridSample(node, inputs)
 	case "BatchNormalization":
 		result = convertBatchNormalization(m, convertedOutputs, node, inputs)
+	case "InstanceNormalization":
+		result = convertInstanceNormalization(node, inputs)
 	case "LayerNormalization":
 		result = convertLayerNormalization(m, convertedOutputs, node, inputs)
 	case "SimplifiedLayerNormalization":
 		result = convertSimplifiedLayerNormalization(m, convertedOutputs, node, inputs)
+	case "SkipSimplifiedLayerNormalization":
+		result = convertSkipSimplifiedLayerNormalization(m, convertedOutputs, node, inputs)
 	case "RotaryEmbedding":
 		result = convertRotaryEmbedding(m, convertedOutputs, node, inputs)
 	case "MultiHeadAttention":
@@ -664,10 +702,12 @@ func (m *Model) convertNode(ctx *context.Context, g *Graph, node *protos.NodePro
 		result = convertTrilu(m, convertedOutputs, node, inputs)
 	case "ScatterND":
 		result = convertScatterND(m, convertedOutputs, node, inputs)
+	case "TreeEnsembleClassifier":
+		result = convertTreeEnsembleClassifier(node, inputs, convertedOutputs)
 
 	// Control flow ops:
 	case "If":
-		result = convertIf(ctx, m, convertedOutputs, node, inputs)
+		result = convertIf(scope, m, convertedOutputs, node, inputs)
 
 	// Sorting/ranking ops:
 	case "TopK":
