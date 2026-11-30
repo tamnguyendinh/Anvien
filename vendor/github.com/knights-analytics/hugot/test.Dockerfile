@@ -4,6 +4,8 @@ FROM ghcr.io/knights-analytics/hugot/models:latest AS models
 
 FROM --platform=$BUILDPLATFORM hugot:latest AS hugot-test
 
+ENV GOEXPERIMENT=simd
+
 COPY . /build
 COPY --from=models /models /build/models
 
@@ -21,4 +23,3 @@ FROM --platform=$BUILDPLATFORM scratch AS artifacts
 
 COPY --from=hugot-test /usr/lib/libonnxruntime.so libonnxruntime-linux-x64.so
 COPY --from=hugot-test /usr/lib/libonnxruntime-genai.so libonnxruntime-genai-linux-x64.so
-COPY --from=hugot-test /usr/lib/libtokenizers.a libtokenizers.a
